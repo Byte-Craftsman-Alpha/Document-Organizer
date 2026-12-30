@@ -11,23 +11,23 @@
 </p>
 
 <p align="center">
-  <a href="https://flutter.dev"><img src="https://img.shields.io/badge/Flutter-3.27.0-02569B?logo=flutter&logoColor=white" alt="Flutter 3.27" /></a>
-  <a href="https://dart.dev"><img src="https://img.shields.io/badge/Dart-3.6.0-0175C2?logo=dart&logoColor=white" alt="Dart 3.6" /></a>
-  <a href="https://developer.android.com"><img src="https://img.shields.io/badge/Android-API%2035-3DDC84?logo=android&logoColor=white" alt="Android API 35" /></a>
+  <a href="https://flutter.dev"><img src="https://img.shields.io/badge/Flutter-3.44.1-02569B?logo=flutter&logoColor=white" alt="Flutter 3.44" /></a>
+  <a href="https://dart.dev"><img src="https://img.shields.io/badge/Dart-3.12.1-0175C2?logo=dart&logoColor=white" alt="Dart 3.12" /></a>
+  <a href="https://developer.android.com"><img src="https://img.shields.io/badge/Android-API%2036-3DDC84?logo=android&logoColor=white" alt="Android" /></a>
+  <a href="https://github.com/Byte-Craftsman-Alpha/Document-Organizer/releases"><img src="https://img.shields.io/github/v/release/Byte-Craftsman-Alpha/Document-Organizer?label=Releases&color=C9726C" alt="Releases" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
-  <a href="PRIVACY_POLICY.md"><img src="https://img.shields.io/badge/Privacy-Policy-blue.svg" alt="Privacy Policy" /></a>
-  <a href="TERMS_AND_CONDITIONS.md"><img src="https://img.shields.io/badge/Terms-Conditions-orange.svg" alt="Terms and Conditions" /></a>
   <a href="https://github.com/Byte-Craftsman-Alpha/Document-Organizer/actions"><img src="https://img.shields.io/badge/Build-Passing-brightgreen?logo=githubactions&logoColor=white" alt="CI/CD" /></a>
-  <a href="https://teamparadox.in"><img src="https://img.shields.io/badge/Team-Paradox-6C5CE7" alt="Team Paradox" /></a>
 </p>
 
 <p align="center">
   <a href="#highlights--features">Features</a> &bull;
   <a href="#live-screenshots">Screenshots</a> &bull;
+  <a href="docs/USAGE_AND_SHARING_GUIDE.md">Usage &amp; Sharing Guide</a> &bull;
+  <a href="https://github.com/Byte-Craftsman-Alpha/Document-Organizer/releases">Releases</a> &bull;
   <a href="docs/APP_ARCHITECTURE.md">Architecture</a> &bull;
-  <a href="PRIVACY_POLICY.md">Privacy Policy</a> &bull;
-  <a href="TERMS_AND_CONDITIONS.md">Terms &amp; Conditions</a> &bull;
-  <a href="LICENSE">License</a>
+  <a href="docs/PROJECT_REPORT.md">Project Report</a> &bull;
+  <a href="PRIVACY_POLICY.md">Privacy</a> &bull;
+  <a href="TERMS_AND_CONDITIONS.md">Terms</a>
 </p>
 
 ---
@@ -50,7 +50,14 @@
 | Security & Biometrics | Encrypted Cache & Quota | Safe Trash Recovery |
 | :---: | :---: | :---: |
 | <img src="docs/assets/screenshots/07_settings_security.png" width="240" alt="Settings & Biometrics" /> | <img src="docs/assets/screenshots/08_drive_storage_details.png" width="240" alt="Encrypted Cache & Quota" /> | <img src="docs/assets/screenshots/09_trash_recovery.png" width="240" alt="Safe Trash Recovery" /> |
-| *Fingerprint / Face lock & Drive state* | *Android KeyStore AES-256 cache (256 MB)* | *30-day soft-delete retention window* |
+| *Fingerprint / Face lock & Drive state* | *Android KeyStore AES-256 cache (configurable)* | *30-day soft-delete retention window* |
+
+### Latest: Multi-Path Direct Share (Live on `SM_A217F` ↔ Linux)
+
+| 1. Open from Settings | 2. Auto-Detected Max Speed | 3. Ready to Receive | 4. Completed (24.2 MB/s) |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/assets/guide_01_settings.png" width="190" alt="Open Direct Share from Settings" /> | <img src="docs/assets/guide_02_direct_share.png" width="190" alt="Direct Share Capability Card" /> | <img src="docs/assets/guide_03_receiving.png" width="190" alt="Ready to Receive" /> | <img src="docs/assets/guide_04_transfer_done.png" width="190" alt="Completed 10MB transfer" /> |
+| *Settings → Direct Share* | *USB / Wi-Fi / CPU cores* | *Live broadcast + toast* | *10/10 chunks, 0 retries* |
 
 ---
 
@@ -67,6 +74,11 @@
 - **Safe 30-Day Trash & Recovery**: Soft-delete allows 30-day file restoration. Purges are atomic and guarded against accidental data loss.
 - **Bilingual Localization (English & Formal Hindi)**: 190+ formal Hindi translation keys with strict zero-translation guardrails protecting raw user metadata.
 - **Zero Lock-In Portability**: Export a complete unencrypted ZIP backup containing all original documents and canonical JSON manifests at any time.
+- **Background Upload Queue & Toast Progress**: Add multiple documents and return straight to the vault while uploads stream concurrently with retries, cancellation, and floating toast progress.
+- **4 Document View Layouts & Swipe Physics**: Switch between **List**, **Tiles**, **Grid**, and **Compact** views, with swipe-right to Share and swipe-left to Trash.
+- **Two-Tier Persistent Preview Cache**: DPI-aware thumbnails downscaled natively via Android `BitmapFactory` (`RGB_565`), persisted on disk across restarts, and configurable from **64 MB – 1 GB** in Settings.
+- **Optimized for 2–3 GB RAM Devices**: R8-shrunk obfuscated `arm64-v8a` release APK (**22.6 MB**, **~79.6 MB** live PSS RAM) with automatic OS low-memory cache trimming.
+- **Experimental Multi-Path Direct Share**: Bond **Wi-Fi LAN + USB** in parallel across Android, Linux, and Windows with adaptive `256 KB – 8 MB` chunks, zero-wait stream hashing (**135.3 MB/s** on `1.1 GB`, **0 retries**), auto-discovery of ready receivers, and live hardware capability detection.
 
 ---
 
@@ -318,6 +330,17 @@ The unified workflow at [`.github/workflows/release-multi-os.yml`](.github/workf
 | **50 MB** | `3.4 MB/s` | `14.0 MB/s` | `76.8 MB/s` | **`81.5 MB/s`** | **24.0×** |
 | **250 MB** | `4.0 MB/s` | `24.4 MB/s` | `101.4 MB/s` | **`103.9 MB/s`** | **26.0×** |
 | **1.1 GB** | `~4.1 MB/s` | `19.0–23.2 MB/s` | `123.5 MB/s` | **`135.3 MB/s`** | **~33×** |
+
+---
+
+## Documentation, Guides & Releases
+
+- **[Latest GitHub Releases](https://github.com/Byte-Craftsman-Alpha/Document-Organizer/releases)** — Download Android (`arm64` APK), Linux, and Windows receiver binaries + SHA-256 checksums.
+- **[Usage & Cross-OS File Sharing Guide](docs/USAGE_AND_SHARING_GUIDE.md)** — Complete step-by-step walkthrough with live screenshots for Android, Linux, and Windows.
+- **[App Architecture](docs/APP_ARCHITECTURE.md)** — Technical design, dataflow, and security architecture.
+- **[Engineering Project Report](docs/PROJECT_REPORT.md)** — Detailed engineering overview.
+- **[Multi-OS Release Workflow](.github/workflows/release-multi-os.yml)** — Automated CI/CD builds for Android, Linux, and Windows.
+- **[Android APK Workflow](.github/workflows/build-apk.yml)** &bull; **[CI Lint & Test](.github/workflows/ci.yml)**
 
 ---
 
