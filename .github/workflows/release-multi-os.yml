@@ -1,0 +1,139 @@
+name: Multi-OS Build & Release
+
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish all OS builds as a GitHub Release'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    name: Build Android (arm64 Release APK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+      - name: Install Dependencies
+        working-directory: vaulty
+        run: flutter pub get
+      - name: Analyze & Test Transfer Engine
+        working-directory: vaulty
+        run: |
+          flutter analyze
+          flutter test test/transfer/
+      - name: Build Optimized arm64 Release APK
+        working-directory: vaulty
+        run: flutter build apk --release --target-platform android-arm64 --obfuscate --split-debug-info=build/symbols
+      - name: Stage Artifact
+        run: |
+          mkdir -p out/android
+          cp vaulty/build/app/outputs/flutter-apk/app-release.apk out/android/Vaulty-android-arm64.apk
+          cd out/android && sha256sum Vaulty-android-arm64.apk > Vaulty-android-arm64.apk.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vaulty-android
+          path: out/android/*
+
+  linux:
+    name: Build Linux (Receiver CLI + Desktop Prep)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+      - name: Install Linux Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libsecret-1-dev libjsoncpp-dev
+      - name: Install Dependencies
+        working-directory: vaulty
+        run: flutter pub get
+      - name: Compile Standalone Linux Receiver Binary
+        working-directory: vaulty
+        run: |
+          mkdir -p ../out/linux
+          dart compile exe tool/vaulty_receiver.dart -o ../out/linux/vaulty-receiver-linux-x64
+          cd ../out/linux && sha256sum vaulty-receiver-linux-x64 > vaulty-receiver-linux-x64.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vaulty-linux
+          path: out/linux/*
+
+  windows:
+    name: Build Windows (Receiver CLI)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+      - name: Install Dependencies
+        working-directory: vaulty
+        run: flutter pub get
+      - name: Compile Standalone Windows Receiver Binary
+        working-directory: vaulty
+        shell: bash
+        run: |
+          mkdir -p ../out/windows
+          dart compile exe tool/vaulty_receiver.dart -o ../out/windows/vaulty-receiver-windows-x64.exe
+          cd ../out/windows && sha256sum vaulty-receiver-windows-x64.exe > vaulty-receiver-windows-x64.exe.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vaulty-windows
+          path: out/windows/*
+
+  release:
+    name: Publish Multi-OS GitHub Release
+    needs: [ android, linux, windows ]
+    if: github.event_name == 'push' || inputs.publish_release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Package Source & Checksums
+        run: |
+          git archive --format=zip HEAD -o dist/Vaulty-source.zip
+          cd dist && sha256sum Vaulty-source.zip > Vaulty-source.zip.sha256
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name == 'main' && format('v0.4.0-multi.{0}', github.run_number) || github.ref_name }}
+          name: Vaulty Multi-OS (${{ github.ref_name }})
+          body: |
+            ## Vaulty Multi-OS Release
+
+            Includes builds for **Android**, **Linux**, and **Windows**:
+            - `Vaulty-android-arm64.apk` — R8-shrunk, obfuscated release APK
+            - `vaulty-receiver-linux-x64` — Standalone Linux multi-path file receiver
+            - `vaulty-receiver-windows-x64.exe` — Standalone Windows multi-path file receiver
+            - `Vaulty-source.zip` — Complete source archive
+
+            See [`docs/USAGE_AND_SHARING_GUIDE.md`](docs/USAGE_AND_SHARING_GUIDE.md) for setup, cross-OS Wi-Fi + USB sharing, and troubleshooting.
+          files: dist/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

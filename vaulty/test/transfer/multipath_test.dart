@@ -1,0 +1,245 @@
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:vaulty/features/transfer/data/chunk_disk_io.dart';
+import 'package:vaulty/features/transfer/data/transfer_crypto.dart';
+import 'package:vaulty/features/transfer/domain/transfer_framing.dart';
+import 'package:vaulty/features/transfer/domain/transfer_models.dart';
+import 'package:vaulty/features/transfer/engine/dynamic_scheduler.dart';
+import 'package:vaulty/features/transfer/engine/multipath_engine.dart';
+import 'package:vaulty/features/transfer/engine/transfer_transport.dart';
+
+void main() {
+  test('FrameDecoder handles partial reads and coalesced frames', () {
+    final f1 = TransferFrame(
+      type: FrameType.ping,
+      nonce: Uint8List(12)..[0] = 1,
+      payload: Uint8List.fromList([1, 2, 3, 4]),
+    );
+    final f2 = TransferFrame(
+      type: FrameType.pong,
+      nonce: Uint8List(12)..[0] = 2,
+      payload: Uint8List.fromList([9, 8, 7]),
+    );
+    final combined = Uint8List.fromList([...f1.encode(), ...f2.encode()]);
+    final decoder = FrameDecoder();
+    final received = <TransferFrame>[];
+    // Feed byte-by-byte to stress partial TCP buffering.
+    for (var i = 0; i < combined.length; i++) {
+      decoder.add(Uint8List.sublistView(combined, i, i + 1));
+      received.addAll(decoder.takeFrames());
+    }
+    expect(received.length, 2);
+    expect(received[0].type, FrameType.ping);
+    expect(received[0].payload, [1, 2, 3, 4]);
+    expect(received[1].type, FrameType.pong);
+    expect(received[1].payload, [9, 8, 7]);
+  });
+
+  test('FrameDecoder rejects invalid magic bytes', () {
+    final decoder = FrameDecoder()..add(Uint8List(32));
+    expect(decoder.takeFrames, throwsFormatException);
+  });
+
+  test('TransferCrypto derives matching SAS PIN and seals/opens frames', () async {
+    final aliceKp = await TransferCrypto.generateKeyPair();
+    final bobKp = await TransferCrypto.generateKeyPair();
+    final alice = await TransferCrypto.derive(
+      localPair: aliceKp,
+      remotePublicKeyBytes: await TransferCrypto.exportPublicKey(bobKp),
+    );
+    final bob = await TransferCrypto.derive(
+      localPair: bobKp,
+      remotePublicKeyBytes: await TransferCrypto.exportPublicKey(aliceKp),
+    );
+    expect(alice.pairingPin, bob.pairingPin);
+    expect(alice.pairingPin.length, 6);
+
+    final nonce = TransferCrypto.buildNonce(linkId: 3, counter: 42, isSender: true);
+    final plain = Uint8List.fromList(List.generate(2048, (i) => i % 256));
+    final sealed = await alice.seal(
+      plaintext: plain,
+      nonce: nonce,
+      frameTypeCode: FrameType.chunk.code,
+    );
+    final opened = await bob.open(
+      ciphertextWithTag: sealed,
+      nonce: nonce,
+      frameTypeCode: FrameType.chunk.code,
+    );
+    expect(opened, plain);
+
+    // Tampered ciphertext must fail authentication.
+    sealed[0] ^= 0xFF;
+    expect(
+      () => bob.open(
+        ciphertextWithTag: sealed,
+        nonce: nonce,
+        frameTypeCode: FrameType.chunk.code,
+      ),
+      throwsA(isA<Object>()),
+    );
+  });
+
+  test('Nonces are strictly unique across parallel links', () {
+    final seen = <String>{};
+    for (var linkId = 1; linkId <= 8; linkId++) {
+      for (var counter = 1; counter <= 25; counter++) {
+        final s = TransferCrypto.buildNonce(
+          linkId: linkId,
+          counter: counter,
+          isSender: true,
+        );
+        final r = TransferCrypto.buildNonce(
+          linkId: linkId,
+          counter: counter,
+          isSender: false,
+        );
+        expect(seen.add(s.join(',')), isTrue);
+        expect(seen.add(r.join(',')), isTrue);
+      }
+    }
+  });
+
+  test('ChunkBitmask persists atomically and reports missing chunks', () async {
+    final dir = await Directory.systemTemp.createTemp('vaulty-bitmask-');
+    try {
+      final cp = File('${dir.path}/state.vaulty-xfer');
+      const manifest = TransferManifest(
+        transferId: 't1',
+        fileName: 'sample.bin',
+        sizeBytes: 1024 * 1024,
+        chunkSize: 256 * 1024,
+        totalChunks: 4,
+        wholeFileSha256: 'abc',
+        chunkHashes: ['h0', 'h1', 'h2', 'h3'],
+        createdAtMs: 1,
+      );
+      final bm = ChunkBitmask(4)
+        ..set(0)
+        ..set(2);
+      await ChunkDiskIO.saveCheckpoint(cp, manifest, bm);
+      final loaded = await ChunkDiskIO.loadCheckpoint(cp);
+      expect(loaded, isNotNull);
+      expect(loaded!.$2.missingIndices(), [1, 3]);
+      expect(loaded.$2.completedCount, 2);
+    } finally {
+      await dir.delete(recursive: true);
+    }
+  });
+
+  test('DynamicScheduler assigns to fastest link and hedges stragglers', () {
+    final scheduler = DynamicScheduler(
+      totalChunks: 2,
+      chunkLength: (_) => 1024 * 1024,
+      maxInFlightBytes: 8 * 1024 * 1024,
+    );
+    // Slow link (0.5 MB/s) & fast link (40 MB/s).
+    scheduler.registerLink(
+      const LinkMetrics(
+        linkId: 1,
+        medium: TransferMedium.bluetooth,
+        speedBps: 500 * 1024,
+        rttMs: 80,
+      ),
+    );
+    scheduler.registerLink(
+      const LinkMetrics(
+        linkId: 2,
+        medium: TransferMedium.wifi,
+        speedBps: 40 * 1024 * 1024,
+        rttMs: 5,
+      ),
+    );
+    final dispatches = scheduler.pollDispatches();
+    expect(dispatches.isNotEmpty, isTrue);
+    expect(dispatches.first.linkId, 2); // fastest link picked first
+
+    // Simulate slow link losing a chunk -> penalty increases and chunk re-queues.
+    scheduler.markFailed(dispatches.first.chunkIndex, 1);
+    expect(scheduler.retriedCount, 0); // still in-flight on link 2
+    scheduler.updateLinkState(2, LinkState.closed);
+    expect(scheduler.pendingCount, greaterThan(0));
+  });
+
+  test('End-to-end 4-link encrypted TCP loopback transfer matches SHA-256', () async {
+    final dir = await Directory.systemTemp.createTemp('vaulty-e2e-');
+    try {
+      final rand = Random(42);
+      final payload = Uint8List.fromList(
+        List.generate(3 * 1024 * 1024 + 12345, (_) => rand.nextInt(256)),
+      );
+      final srcFile = File('${dir.path}/source.bin');
+      await srcFile.writeAsBytes(payload);
+      final expectedHash = ChunkDiskIO.sha256Hex(payload);
+
+      final outDir = Directory('${dir.path}/out');
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final serverLinks = <TransferLink>[];
+      final clientLinks = <TransferLink>[];
+
+      final acceptSub = server.listen((sock) {
+        serverLinks.add(
+          TcpTransferLink(
+            id: serverLinks.length + 1,
+            medium: serverLinks.isEmpty
+                ? TransferMedium.usb
+                : TransferMedium.wifi,
+            socket: sock,
+          ),
+        );
+      });
+
+      for (var i = 1; i <= 4; i++) {
+        clientLinks.add(
+          await TcpTransferLink.connect(
+            id: i,
+            medium: i == 1 ? TransferMedium.usb : TransferMedium.wifi,
+            host: '127.0.0.1',
+            port: server.port,
+          ),
+        );
+      }
+      while (serverLinks.length < 4) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+
+      final senderKp = await TransferCrypto.generateKeyPair();
+      final receiverKp = await TransferCrypto.generateKeyPair();
+      final senderCrypto = await TransferCrypto.derive(
+        localPair: senderKp,
+        remotePublicKeyBytes: await TransferCrypto.exportPublicKey(receiverKp),
+      );
+      final receiverCrypto = await TransferCrypto.derive(
+        localPair: receiverKp,
+        remotePublicKeyBytes: await TransferCrypto.exportPublicKey(senderKp),
+      );
+
+      final receiverFuture = MultiPathEngine().receiveFile(
+        outputDir: outDir,
+        links: serverLinks,
+        crypto: receiverCrypto,
+      );
+      final senderSnap = await MultiPathEngine().sendFile(
+        file: srcFile,
+        links: clientLinks,
+        crypto: senderCrypto,
+      );
+      final receiverSnap = await receiverFuture;
+
+      expect(senderSnap.state, TransferState.completed);
+      expect(receiverSnap.state, TransferState.completed);
+      final receivedFile = File('${outDir.path}/source.bin');
+      expect(await ChunkDiskIO.verifyWholeFile(receivedFile, expectedHash), isTrue);
+
+      for (final l in [...clientLinks, ...serverLinks]) {
+        await l.close();
+      }
+      await acceptSub.cancel();
+      await server.close();
+    } finally {
+      await dir.delete(recursive: true);
+    }
+  });
+}

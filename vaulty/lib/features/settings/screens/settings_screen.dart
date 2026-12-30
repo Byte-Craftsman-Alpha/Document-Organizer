@@ -403,6 +403,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     onTap: busy ? null : export,
                   ),
                   if (busy) const SkeletonBox(height: Metrics.touch),
+                  const Divider(height: 1),
+                  AppListTile(
+                    leading: const Icon(AppIcons.share),
+                    title: const AppText('Direct Multi-Path Share'),
+                    subtitle: const AppText(
+                      'Experimental · Wi-Fi + USB chunked transfer',
+                    ),
+                    trailing: const Icon(AppIcons.chevronRight),
+                    onTap: () => context.push('/transfer'),
+                  ),
                   if (kDebugMode) ...[
                     const Divider(height: 1),
                     AppListTile(

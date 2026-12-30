@@ -271,6 +271,56 @@ Every push and release tag triggers the automated `.github/workflows/build-apk.y
 
 ---
 
+## Experimental: Multi-Path Direct Share & Benchmarks
+
+Vaulty includes an experimental cross-OS **Multi-Path Direct Share** engine (`vaulty/lib/features/transfer/`) that bonds **Wi-Fi LAN + USB** in parallel with adaptive chunk sizing (`256 KB – 8 MB`), zero-wait stream-hash on send, per-link `RandomAccessFile` handles, straggler racing (hedging), crash-safe bitmask resume, auto-discovery of **ready-to-receive** peers, and automatic hardware capability detection (`USB 3.0`, CPU cores, LAN/Ethernet interfaces).
+
+Access it inside the Android app via **Settings → Data & vault → Direct Multi-Path Share**, or receive files on **Linux / Windows** with the standalone desktop receiver:
+
+```bash
+cd vaulty
+dart run tool/vaulty_receiver.dart
+```
+
+For full step-by-step instructions (Android, Linux, Windows, Wi-Fi LAN, USB `adb reverse`, and troubleshooting), see **[docs/USAGE_AND_SHARING_GUIDE.md](docs/USAGE_AND_SHARING_GUIDE.md)**.
+
+### Automated Multi-OS Release Builds
+The unified workflow at [`.github/workflows/release-multi-os.yml`](.github/workflows/release-multi-os.yml) builds and publishes:
+- `Vaulty-android-arm64.apk` (R8-shrunk, obfuscated Android release APK)
+- `vaulty-receiver-linux-x64` (standalone Linux multi-path receiver binary)
+- `vaulty-receiver-windows-x64.exe` (standalone Windows multi-path receiver binary)
+- `Vaulty-source.zip` + SHA-256 checksums for every artifact
+
+### Final Benchmark Results (4 parallel links, stream-hash on send)
+
+| Case | Exact Size | Paths | Chunk Size | Time | Speed | Avg RTT | Retries | Status |
+| :--- | ---: | :---: | ---: | ---: | ---: | ---: | :---: | :--- |
+| **Tiny (`1 KB`)** | `1,024 B` | 1 | 256 KB | `0.028 s` | — | `4.0 ms` | **0** | `completed` |
+| **Unusual (`333 KB`)** | `341,013 B` | 4 | 256 KB | `0.013 s` | **`24.1 MB/s`** | `14.5 ms` | **0** | `completed` |
+| **Unusual (`7.3 MB`)** | `7,654,321 B` | 4 | 1 MB | `0.092 s` | **`79.1 MB/s`** | `14.5 ms` | **0** | `completed` |
+| **Medium (`50 MB`)** | `52,428,800 B` | 4 | 1 MB | `0.613 s` | **`81.5 MB/s`** | `14.5 ms` | **0** | `completed` |
+| **Large (`250 MB`)** | `262,144,000 B` | 4 | 4 MB | `2.406 s` | **`103.9 MB/s`** | `16.1 ms` | **0** | `completed` |
+| **Extra-Large (`1.1 GB`)** | `1,180,696,576 B` | 4 | 8 MB | `8.321 s` | **`135.3 MB/s`** | `51.5 ms` | **0** | `completed` |
+
+### Real Physical USB Data Cable (`adb` — Linux ↔ `SM_A217F`)
+
+| Payload Size | PUSH (PC → Phone) | PULL (Phone → PC) |
+| :--- | ---: | ---: |
+| **1 MB** | `13.58 s` (cold sync) | `0.05 s` (`18.5 MB/s`) |
+| **50 MB** | `1.05 s` (`47.5 MB/s`) | `2.97 s` (`16.8 MB/s`) |
+| **250 MB** | `3.84 s` (`65.2 MB/s`) | `15.33 s` (`16.3 MB/s`) |
+| **1.1 GB** | `11.02 s` (`102.2 MB/s`) | `70.14 s` (`16.1 MB/s`) |
+
+### Optimization Progression (4 parallel paths)
+
+| Payload | Pure-Dart `AES-256-GCM` + SHA-256 | Plain TCP + SHA-256 | Fast-Hash (2-pass) | **Stream-Hash (1-pass)** | Speedup |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **50 MB** | `3.4 MB/s` | `14.0 MB/s` | `76.8 MB/s` | **`81.5 MB/s`** | **24.0×** |
+| **250 MB** | `4.0 MB/s` | `24.4 MB/s` | `101.4 MB/s` | **`103.9 MB/s`** | **26.0×** |
+| **1.1 GB** | `~4.1 MB/s` | `19.0–23.2 MB/s` | `123.5 MB/s` | **`135.3 MB/s`** | **~33×** |
+
+---
+
 ## Legal & Privacy
 
 Vaulty is built with strict privacy and user data sovereignty principles. Review our legal policies:

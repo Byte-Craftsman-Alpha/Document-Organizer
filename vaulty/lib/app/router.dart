@@ -15,6 +15,7 @@ import '../features/documents/screens/document_detail_screen.dart';
 import '../features/upload/screens/document_form_screen.dart';
 import '../features/search/screens/search_screen.dart';
 import '../features/trash/screens/trash_screen.dart';
+import '../features/transfer/screens/transfer_screen.dart';
 import '../features/settings/screens/settings_screen.dart';
 import '../features/settings/providers/settings_providers.dart';
 import 'home_shell.dart';
@@ -136,6 +137,11 @@ final routerProvider = Provider<GoRouter>((ref) {
         path: '/trash',
         pageBuilder: (_, s) =>
             VaultPage(key: s.pageKey, child: const TrashScreen()),
+      ),
+      GoRoute(
+        path: '/transfer',
+        pageBuilder: (_, s) =>
+            VaultPage(key: s.pageKey, child: const TransferScreen()),
       ),
       if (kDebugMode)
         GoRoute(
