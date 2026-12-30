@@ -152,7 +152,62 @@ Then send to `127.0.0.1:45789` on Android (with **USB** enabled).
 
 ---
 
-## 3. Troubleshooting & Tips
+## 3. Maximum-Speed Multi-Channel Sharing (Bonding Wi-Fi + USB Together)
+
+To reach the **highest speed both devices can physically achieve**, enable and connect **every** high-speed medium simultaneously. Vaulty's `DynamicScheduler` automatically measures each link's real-time throughput and RTT, splits chunks across all active links proportionally, and races slow chunks onto faster links (**straggler hedging**).
+
+### Realistic Combined Speed Ceilings
+
+| Your Hardware Combo | Wi-Fi Alone | USB Alone | **Bonded (Wi-Fi + USB Together)** |
+| :--- | :---: | :---: | :---: |
+| **2.4 GHz Wi-Fi + USB 2.0** | `5–12 MB/s` | `25–35 MB/s` | **`~30–45 MB/s`** |
+| **Wi-Fi 5 (5 GHz) + USB 2.0** *(e.g. `SM_A217F`)* | `30–45 MB/s` | `25–35 MB/s` | **`~55–75 MB/s`** *(~1 GB in 14–18s)* |
+| **Wi-Fi 6 (5/6 GHz) + USB 3.0/3.2** | `80–150 MB/s` | `200–450 MB/s` | **`~280–550 MB/s`** *(~1 GB in 2–3.5s)* |
+| **Gigabit Ethernet (PC) + Wi-Fi 6 + USB 3.2** | `80–150 MB/s` | `200–450 MB/s` | **Maxes out flash storage write speed** |
+
+### Step-by-Step: Bond Wi-Fi + USB Simultaneously
+
+#### 1. Prepare the Fastest Wireless Link (Wi-Fi 5 / Wi-Fi 6)
+- Connect both your phone and desktop to the **5 GHz or 6 GHz** band of your router (avoid 2.4 GHz — it is 3–8× slower).
+- **No router nearby?** Turn on your phone's **5 GHz Mobile Hotspot** (or **Wi-Fi Direct**), and connect your Linux/Windows laptop to it. You get direct Wi-Fi 5/6 speed with zero router overhead.
+- Ensure both devices share the same subnet (e.g. both `192.168.31.x`).
+
+#### 2. Add the Fastest Wired Link (USB 2.0 or USB 3.0)
+- Plug in a **data-capable USB cable** (for USB 3.0/3.2 speeds of 200–450 MB/s, use a **USB 3.x cable** plugged into a **blue/SS USB 3.x port** on your PC).
+- Forward the transfer port over USB (works on both **Linux** and **Windows**):
+  ```bash
+  adb reverse tcp:45789 tcp:45789
+  ```
+  - **Linux**: `CapabilityDetector` automatically checks `/sys/bus/usb/devices/*/speed` (`>= 5000 Mbps`) and upgrades to **USB 3.0 mode** (`6 streams`, `8 MB chunks`).
+  - **Alternative (no ADB needed)**: Turn on **USB Tethering** in Android Settings (creates an `rndis0` / `usb0` network interface that Vaulty detects automatically alongside Wi-Fi!).
+
+#### 3. Enable All Available Mediums in Vaulty
+1. On **Linux / Windows**, start the receiver:
+   ```bash
+   ./vaulty-receiver-linux-x64       # Linux
+   .\vaulty-receiver-windows-x64.exe # Windows
+   ```
+   *(On startup, it prints its detected capabilities — e.g. `USB 3.0 + Wi-Fi/LAN bonded · ~6 streams · 8 MB chunks · est. 320 MB/s`.)*
+2. On **Android**, open **Settings → Data & vault → Direct Multi-Path Share**.
+3. Under **Active mediums**, verify **both** **`Wi-Fi LAN`** and **`USB`** are selected.
+4. Check the top **Your max speed** card and the peer's **Max: ~X MB/s** line — Vaulty automatically picks the fastest shared capability between both devices.
+5. Tap **Send** on the discovered **Ready to receive** desktop card (Vaulty opens parallel Wi-Fi streams **and** automatically adds the `127.0.0.1:45789` USB link at the same time!).
+
+### Other Mediums & Their Best Role
+- **Ethernet (desktop) + Wi-Fi (phone)**: Best wireless pairing when your PC has a wired LAN port — eliminates Wi-Fi airtime contention.
+- **Internet / Relay *(Phase 3)***: Off-LAN fallback when devices are in different locations; can also add mobile data (4G/5G) throughput if bonded independently.
+- **Bluetooth *(fallback only)***: Caps at **~0.2–2 MB/s**, so Vaulty intentionally keeps it out of bulk chunk transfers and reserves it for discovery, pairing, and tiny-file fallback when no Wi-Fi or USB is available.
+
+### Quick Max-Speed Checklist
+- [ ] Phone & PC on **5 GHz / 6 GHz Wi-Fi** (or direct hotspot) — same subnet
+- [ ] **USB data cable** plugged into a **USB 3.0 (blue/SS)** port if supported
+- [ ] `adb reverse tcp:45789 tcp:45789` active (or **USB Tethering** enabled)
+- [ ] Both **`Wi-Fi LAN`** and **`USB`** toggled **ON** in Direct Share
+- [ ] Keep screen on / app foregrounded during multi-GB transfers so Android doesn't throttle sockets
+
+---
+
+## 4. Troubleshooting & Tips
 
 | Issue | Solution |
 | :--- | :--- |
