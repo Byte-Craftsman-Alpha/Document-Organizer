@@ -13,21 +13,28 @@ class PreviewCache {
   final _pendingDisk = <String, Future<Uint8List?>>{};
   final revision = ValueNotifier<int>(0);
   int _totalBytes = 0;
-  int _maxBytes = 24 * 1024 * 1024; // 24 MB default memory budget for 4 GB RAM
+  int _maxBytes = 16 * 1024 * 1024; // 16 MB memory budget (tuned for 2-3 GB RAM)
   int _maxDiskBytes = 128 * 1024 * 1024; // 128 MB default persistent disk budget
 
   int get totalBytes => _totalBytes;
   int get maxBytes => _maxBytes;
 
   void configure({required int maxCacheMb}) {
-    // Allocate ~1/8th in memory (capped 12-48 MB) and 50% on disk for persistent previews.
-    final memDerived = (maxCacheMb * 1024 * 1024) ~/ 8;
-    _maxBytes = memDerived.clamp(12 * 1024 * 1024, 48 * 1024 * 1024);
+    // Keep memory footprint lean (~1/12th, capped 8-32 MB) while disk keeps full persistence.
+    final memDerived = (maxCacheMb * 1024 * 1024) ~/ 12;
+    _maxBytes = memDerived.clamp(8 * 1024 * 1024, 32 * 1024 * 1024);
     _maxDiskBytes = ((maxCacheMb * 1024 * 1024) ~/ 2).clamp(
       32 * 1024 * 1024,
       512 * 1024 * 1024,
     );
     _evict();
+  }
+
+  /// Drops in-memory entries on OS low-memory signals while keeping disk cache intact.
+  void trimMemory() {
+    if (_entries.isEmpty) return;
+    _entries.clear();
+    _totalBytes = 0;
   }
 
   Uint8List? get(String key) {

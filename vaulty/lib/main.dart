@@ -5,6 +5,7 @@ import 'features/settings/providers/ui_preferences.dart';
 import 'features/onboarding/onboarding_gate.dart';
 import 'data/device/renewal_bridge.dart';
 
+import 'data/cache/preview_cache.dart';
 import 'data/device/file_actions.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -18,10 +19,10 @@ import 'features/settings/providers/settings_providers.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  // Keep decoded image memory bounded for 4 GB RAM devices.
+  // Keep decoded image memory tightly bounded for smooth 2-3 GB RAM devices.
   PaintingBinding.instance.imageCache
-    ..maximumSize = 80
-    ..maximumSizeBytes = 32 * 1024 * 1024;
+    ..maximumSize = 60
+    ..maximumSizeBytes = 24 * 1024 * 1024;
   GoogleFonts.config.allowRuntimeFetching = false;
   unawaited(pruneOpenedFiles().catchError((Object _) {}));
   final ui = await UiPreferencesController.load();
@@ -36,10 +37,35 @@ Future<void> main() async {
   );
 }
 
-class VaultyApp extends ConsumerWidget {
+class VaultyApp extends ConsumerStatefulWidget {
   const VaultyApp({super.key});
   @override
-  Widget build(BuildContext context, WidgetRef ref) => MaterialApp.router(
+  ConsumerState<VaultyApp> createState() => _VaultyAppState();
+}
+
+class _VaultyAppState extends ConsumerState<VaultyApp>
+    with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didHaveMemoryPressure() {
+    // Gracefully shed in-memory caches on Android low-memory signals (disk cache stays intact).
+    PreviewCache.instance.trimMemory();
+    PaintingBinding.instance.imageCache.clear();
+  }
+
+  @override
+  Widget build(BuildContext context) => MaterialApp.router(
     title: 'Vaulty',
     locale: ref.watch(localeProvider),
     supportedLocales: const [Locale('en'), Locale('hi')],

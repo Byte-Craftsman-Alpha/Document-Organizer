@@ -196,8 +196,9 @@ class DocumentTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final thumbSize = compact ? 44.0 : Metrics.thumbnail;
-    return AppPress(
-      child: Card(
+    return RepaintBoundary(
+      child: AppPress(
+        child: Card(
         clipBehavior: Clip.antiAlias,
         color: selected
             ? context.colors.primaryContainer.withValues(alpha: 0.18)
@@ -282,6 +283,7 @@ class DocumentTile extends StatelessWidget {
           ),
         ),
       ),
+    ),
     );
   }
 }

@@ -33,7 +33,7 @@ Future<Uint8List> _crypt((Uint8List, List<int>, String, bool) input) async {
 }
 
 Future<Uint8List> _cryptOffUi((Uint8List, List<int>, String, bool) input) =>
-    input.$1.length > 256 * 1024
+    input.$1.length > 64 * 1024
     ? Isolate.run(() => _crypt(input))
     : _crypt(input);
 

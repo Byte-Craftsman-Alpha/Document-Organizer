@@ -24,22 +24,24 @@ class AppPress extends StatefulWidget {
 class _AppPressState extends State<AppPress> {
   bool pressed = false;
   @override
-  Widget build(BuildContext context) => Listener(
-    onPointerDown: (_) => setState(() => pressed = true),
-    onPointerUp: (_) => setState(() => pressed = false),
-    onPointerCancel: (_) => setState(() => pressed = false),
-    child: AnimatedScale(
-      scale: pressed && !MediaQuery.disableAnimationsOf(context)
-          ? Motion.pressedScale
-          : 1.0,
-      duration: Motion.of(
-        context,
-        pressed
-            ? const Duration(milliseconds: 90)
-            : const Duration(milliseconds: 240),
+  Widget build(BuildContext context) => RepaintBoundary(
+    child: Listener(
+      onPointerDown: (_) => setState(() => pressed = true),
+      onPointerUp: (_) => setState(() => pressed = false),
+      onPointerCancel: (_) => setState(() => pressed = false),
+      child: AnimatedScale(
+        scale: pressed && !MediaQuery.disableAnimationsOf(context)
+            ? Motion.pressedScale
+            : 1.0,
+        duration: Motion.of(
+          context,
+          pressed
+              ? const Duration(milliseconds: 90)
+              : const Duration(milliseconds: 240),
+        ),
+        curve: pressed ? Curves.easeOutCubic : Curves.easeOutBack,
+        child: widget.child,
       ),
-      curve: pressed ? Curves.easeOutCubic : Curves.easeOutBack,
-      child: widget.child,
     ),
   );
 }

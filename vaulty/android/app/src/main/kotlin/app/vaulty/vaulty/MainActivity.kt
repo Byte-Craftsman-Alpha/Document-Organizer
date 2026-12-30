@@ -1,6 +1,7 @@
 package app.vaulty.vaulty
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import java.io.ByteArrayOutputStream
@@ -103,6 +104,39 @@ class MainActivity : FlutterFragmentActivity() {
                         val rows = load()
                         val id = call.argument<String>("id")
                         val value: Any? = when(call.method) {
+                            "downscaleImage" -> {
+                                val bytes = call.argument<ByteArray>("bytes") ?: error("No image supplied")
+                                val maxDim = (call.argument<Int>("maxDim") ?: 480).coerceIn(128, 1280)
+                                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                                var sample = 1
+                                val longest = maxOf(bounds.outWidth, bounds.outHeight)
+                                while (longest / (sample * 2) >= maxDim) sample *= 2
+                                val decodeOpts = BitmapFactory.Options().apply {
+                                    inSampleSize = sample
+                                    inPreferredConfig = Bitmap.Config.RGB_565
+                                }
+                                val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+                                    ?: error("Could not decode image")
+                                try {
+                                    val w = decoded.width
+                                    val h = decoded.height
+                                    val scale = minOf(1.0f, maxDim.toFloat() / maxOf(w, h).coerceAtLeast(1))
+                                    val target = if (scale < 0.99f) {
+                                        Bitmap.createScaledBitmap(decoded, (w * scale).toInt().coerceAtLeast(1), (h * scale).toInt().coerceAtLeast(1), true)
+                                    } else decoded
+                                    try {
+                                        ByteArrayOutputStream().use { out ->
+                                            target.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                                            out.toByteArray()
+                                        }
+                                    } finally {
+                                        if (target !== decoded) target.recycle()
+                                    }
+                                } finally {
+                                    decoded.recycle()
+                                }
+                            }
                             "renderPdf" -> {
                                 val bytes = call.argument<ByteArray>("bytes") ?: error("No PDF supplied")
                                 check(bytes.size <= maximum)

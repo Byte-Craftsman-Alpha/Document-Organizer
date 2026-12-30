@@ -1,8 +1,25 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
+
+const _thumbChannel = MethodChannel('app.vaulty/incoming');
+
+Future<Uint8List> _compactPreview(Uint8List bytes) async {
+  // Only downscale large raw images (> 200 KB) on Android; preserves small files verbatim.
+  if (!Platform.isAndroid || bytes.length < 200 * 1024) return bytes;
+  try {
+    final compact = await _thumbChannel.invokeMethod<Uint8List>(
+      'downscaleImage',
+      {'bytes': bytes, 'maxDim': 640},
+    );
+    if (compact != null && compact.isNotEmpty && compact.length < bytes.length) {
+      return compact;
+    }
+  } catch (_) {}
+  return bytes;
+}
 
 Future<Directory> _previewDir() async {
   final root = await getApplicationSupportDirectory();
@@ -29,11 +46,12 @@ Future<void> writePreviewDisk(
   required int maxDiskBytes,
 }) async {
   try {
+    final toSave = await _compactPreview(bytes);
     final dir = await _previewDir();
     await dir.create(recursive: true);
     final file = File('${dir.path}/${_diskName(key)}');
     final tmp = File('${file.path}.tmp');
-    await tmp.writeAsBytes(bytes, flush: true);
+    await tmp.writeAsBytes(toSave, flush: true);
     await tmp.rename(file.path);
 
     // LRU evict oldest previews if total exceeds budget.
