@@ -156,40 +156,100 @@ class AppTextField extends StatelessWidget {
     this.keyboardType,
     this.autofocus = false,
     this.suffix,
+    this.showLabel = true,
   });
   final String label;
   final String? hint, errorText;
   final TextEditingController? controller;
   final FormFieldValidator<String>? validator;
   final ValueChanged<String>? onChanged, onSubmitted;
-  final bool readOnly, autofocus;
+  final bool readOnly, autofocus, showLabel;
   final VoidCallback? onTap;
   final IconData? icon;
   final TextInputType? keyboardType;
   final Widget? suffix;
   @override
-  Widget build(BuildContext context) => TextFormField(
-    controller: controller,
-    validator: validator == null
-        ? null
-        : (v) {
-            final error = validator!(v);
-            return error == null ? null : context.tr(error);
-          },
-    onChanged: onChanged,
-    onFieldSubmitted: onSubmitted,
-    readOnly: readOnly,
-    onTap: onTap,
-    keyboardType: keyboardType,
-    autofocus: autofocus,
-    autovalidateMode: AutovalidateMode.onUserInteraction,
-    decoration: InputDecoration(
-      labelText: context.tr(label),
-      hintText: hint == null ? null : context.tr(hint!),
-      errorText: errorText,
-      prefixIcon: icon == null ? null : Icon(icon),
-      suffixIcon: suffix,
-    ),
+  Widget build(BuildContext context) {
+    final field = TextFormField(
+      controller: controller,
+      validator: validator == null
+          ? null
+          : (v) {
+              final error = validator!(v);
+              return error == null ? null : context.tr(error);
+            },
+      onChanged: onChanged,
+      onFieldSubmitted: onSubmitted,
+      readOnly: readOnly,
+      onTap: onTap,
+      keyboardType: keyboardType,
+      autofocus: autofocus,
+      autovalidateMode: AutovalidateMode.onUserInteraction,
+      decoration: InputDecoration(
+        hintText: hint == null ? context.tr(label) : context.tr(hint!),
+        errorText: errorText,
+        prefixIcon: icon == null ? null : Icon(icon),
+        suffixIcon: suffix,
+      ),
+    );
+    if (!showLabel) return field;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: 2, bottom: Space.xxs + 2),
+          child: AppText(
+            label,
+            style: context.type.labelMedium?.copyWith(
+              color: context.colors.onSurfaceVariant,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ),
+        field,
+      ],
+    );
+  }
+}
+
+class AppDropdownField<T> extends StatelessWidget {
+  const AppDropdownField({
+    super.key,
+    required this.label,
+    required this.items,
+    required this.onChanged,
+    this.value,
+    this.isExpanded = true,
+  });
+  final String label;
+  final T? value;
+  final List<DropdownMenuItem<T>> items;
+  final ValueChanged<T?> onChanged;
+  final bool isExpanded;
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Padding(
+        padding: const EdgeInsets.only(left: 2, bottom: Space.xxs + 2),
+        child: AppText(
+          label,
+          style: context.type.labelMedium?.copyWith(
+            color: context.colors.onSurfaceVariant,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+      ),
+      DropdownButtonFormField<T>(
+        initialValue: value,
+        isExpanded: isExpanded,
+        decoration: const InputDecoration(),
+        items: items,
+        onChanged: onChanged,
+      ),
+    ],
   );
 }
 
@@ -445,47 +505,59 @@ class StatBar extends StatelessWidget {
   final double value, secondary;
   final String label;
   @override
-  Widget build(BuildContext context) => Semantics(
-    label: label,
-    value: '${(value * 100).round()} percent',
-    child: RepaintBoundary(
-      child: TweenAnimationBuilder<double>(
-        tween: Tween(begin: 0, end: value.clamp(0, 1)),
-        duration: Motion.of(context, Motion.page),
-        curve: Motion.enter,
-        builder: (_, v, _) => ClipRRect(
-          borderRadius: Corners.pill,
-          child: SizedBox(
-            height: Metrics.bar,
-            child: Stack(
-              children: [
-                Positioned.fill(
-                  child: ColoredBox(color: context.colors.surfaceContainer),
-                ),
-                FractionallySizedBox(
-                  widthFactor: v,
-                  child: ColoredBox(
-                    color: context.tokens.mint,
-                    child: const SizedBox.expand(),
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final trackColor = isDark
+        ? Colors.white.withValues(alpha: 0.12)
+        : Colors.black.withValues(alpha: 0.08);
+    // Ensure tiny non-zero usage (e.g. 6 GB / 5 TB) stays softly visible.
+    final targetValue = value <= 0 ? 0.0 : value.clamp(0.025, 1.0);
+    final targetSecondary =
+        secondary <= 0 ? 0.0 : secondary.clamp(0.015, targetValue);
+    return Semantics(
+      label: label,
+      value: '${(value * 100).round()} percent',
+      child: RepaintBoundary(
+        child: TweenAnimationBuilder<double>(
+          tween: Tween(begin: 0, end: targetValue),
+          duration: Motion.of(context, Motion.page),
+          curve: Motion.enter,
+          builder: (_, v, _) => ClipRRect(
+            borderRadius: Corners.pill,
+            child: SizedBox(
+              width: double.infinity,
+              height: Metrics.bar,
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: ColoredBox(color: trackColor),
                   ),
-                ),
-                FractionallySizedBox(
-                  widthFactor: (secondary * (value == 0 ? 0 : v / value)).clamp(
-                    0,
-                    1,
+                  FractionallySizedBox(
+                    widthFactor: v,
+                    child: ColoredBox(
+                      color: context.tokens.mint.withValues(
+                        alpha: isDark ? 0.72 : 0.9,
+                      ),
+                      child: const SizedBox.expand(),
+                    ),
                   ),
-                  child: ColoredBox(
-                    color: context.tokens.lime,
-                    child: const SizedBox.expand(),
+                  FractionallySizedBox(
+                    widthFactor: targetValue == 0
+                        ? 0
+                        : (targetSecondary * (v / targetValue)).clamp(0, 1),
+                    child: ColoredBox(
+                      color: context.tokens.lime,
+                      child: const SizedBox.expand(),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 class AppTable extends StatelessWidget {

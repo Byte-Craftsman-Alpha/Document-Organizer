@@ -103,25 +103,33 @@ abstract final class AppTheme {
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
         fillColor: variant,
-        contentPadding: Space.card,
-        floatingLabelBehavior: FloatingLabelBehavior.always,
+        isDense: true,
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: Space.md,
+          vertical: Space.sm + 2,
+        ),
+        floatingLabelBehavior: FloatingLabelBehavior.never,
         labelStyle: text.bodyMedium?.copyWith(color: muted),
-        hintStyle: text.bodyMedium?.copyWith(color: muted),
+        hintStyle: text.bodyMedium?.copyWith(color: muted.withValues(alpha: .78)),
         border: OutlineInputBorder(
-          borderRadius: Corners.card,
-          borderSide: BorderSide.none,
+          borderRadius: Corners.input,
+          borderSide: BorderSide(color: line.withValues(alpha: .65)),
         ),
         enabledBorder: OutlineInputBorder(
-          borderRadius: Corners.card,
-          borderSide: BorderSide.none,
+          borderRadius: Corners.input,
+          borderSide: BorderSide(color: line.withValues(alpha: .65)),
         ),
         focusedBorder: OutlineInputBorder(
-          borderRadius: Corners.card,
-          borderSide: BorderSide(color: primary),
+          borderRadius: Corners.input,
+          borderSide: BorderSide(color: primary, width: 1.5),
         ),
         errorBorder: OutlineInputBorder(
-          borderRadius: Corners.card,
-          borderSide: BorderSide(color: error),
+          borderRadius: Corners.input,
+          borderSide: BorderSide(color: error, width: 1.2),
+        ),
+        focusedErrorBorder: OutlineInputBorder(
+          borderRadius: Corners.input,
+          borderSide: BorderSide(color: error, width: 1.5),
         ),
       ),
       filledButtonTheme: FilledButtonThemeData(
@@ -199,12 +207,15 @@ abstract final class AppTheme {
         titleTextStyle: text.titleLarge,
       ),
       snackBarTheme: SnackBarThemeData(
-        backgroundColor: variant,
-        contentTextStyle: text.bodyMedium,
-        actionTextColor: primary,
+        backgroundColor: dark ? AppColors.inkDark : AppColors.ink,
+        contentTextStyle: text.bodyMedium?.copyWith(
+          color: dark ? AppColors.ink : AppColors.surfaceSoft,
+        ),
+        actionTextColor: dark ? AppColors.primaryInk : AppColors.primaryDark,
+        closeIconColor: dark ? AppColors.ink : AppColors.surfaceSoft,
         behavior: SnackBarBehavior.floating,
         shape: shape,
-        elevation: 0,
+        elevation: 6,
       ),
       listTileTheme: ListTileThemeData(
         contentPadding: Space.row,

@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import '../core/widgets/app_widgets.dart';
 import '../features/settings/providers/settings_providers.dart';
 import '../features/upload/widgets/source_sheet.dart';
+import '../features/upload/widgets/upload_toast_overlay.dart';
 import 'bootstrap.dart';
 import '../data/device/incoming_share.dart';
 import '../data/device/renewal_bridge.dart';
@@ -117,7 +118,20 @@ class _HomeShellState extends ConsumerState<HomeShell>
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    body: FadeTransition(opacity: animation, child: widget.shell),
+    body: Stack(
+      children: [
+        FadeTransition(opacity: animation, child: widget.shell),
+        const Positioned(
+          left: 0,
+          right: 0,
+          bottom: 0,
+          child: SafeArea(
+            top: false,
+            child: UploadToastOverlay(),
+          ),
+        ),
+      ],
+    ),
     bottomNavigationBar: NavigationBar(
       selectedIndex: widget.shell.currentIndex >= 2
           ? widget.shell.currentIndex + 1

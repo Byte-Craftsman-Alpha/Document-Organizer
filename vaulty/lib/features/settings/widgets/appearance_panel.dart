@@ -18,18 +18,17 @@ class AppearancePanel extends ConsumerWidget {
             'Appearance & language',
             subtitle: 'Make this device feel like yours',
           ),
-        DropdownButtonFormField<String>(
+        AppDropdownField<String>(
           key: ValueKey(ui.language),
-          initialValue: ui.language,
-          isExpanded: true,
-          decoration: InputDecoration(labelText: context.tr('Language')),
-          items: [
+          value: ui.language,
+          label: 'Language',
+          items: const [
             DropdownMenuItem(
               value: 'system',
               child: AppText('Device language'),
             ),
-            const DropdownMenuItem(value: 'en', child: AppText('English')),
-            const DropdownMenuItem(value: 'hi', child: AppText('हिन्दी')),
+            DropdownMenuItem(value: 'en', child: AppText('English')),
+            DropdownMenuItem(value: 'hi', child: AppText('हिन्दी')),
           ],
           onChanged: (value) {
             if (value == null) return;

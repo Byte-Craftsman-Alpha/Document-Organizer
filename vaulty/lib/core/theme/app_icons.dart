@@ -52,6 +52,7 @@ abstract final class AppIcons {
   // Status & Cloud
   static const cloud = SolarIconsOutline.cloud;
   static const cloudOff = SolarIconsOutline.cloudCross;
+  static const warning = SolarIconsOutline.dangerTriangle;
   static const offline = SolarIconsOutline.cloudCross;
   static const inbox = SolarIconsOutline.inbox;
 

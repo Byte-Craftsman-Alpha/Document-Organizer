@@ -47,7 +47,10 @@ class EncryptedVaultCache extends VaultCache {
   );
   final _cipher = AesGcm.with256bits();
   Future<void> _tail = Future.value();
-  static const maxBytes = 256 * 1024 * 1024;
+  static int maxBytes = 256 * 1024 * 1024;
+  static void setMaxCacheMb(int mb) {
+    maxBytes = mb.clamp(32, 2048) * 1024 * 1024;
+  }
   Future<T> _serial<T>(Future<T> Function() job) {
     final next = _tail.then((_) => job());
     _tail = next.then<void>((_) {}, onError: (Object _, StackTrace _) {});

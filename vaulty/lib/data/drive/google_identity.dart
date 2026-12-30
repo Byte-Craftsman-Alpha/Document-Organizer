@@ -92,19 +92,9 @@ class GoogleIdentity implements DriveIdentity {
         debugPrint('GoogleSignIn background event: $e');
       },
     );
-    if (!skipLightweightAuth) {
-      final attempt = GoogleSignIn.instance.attemptLightweightAuthentication();
-      if (attempt != null) {
-        try {
-          final user = await attempt.timeout(const Duration(seconds: 2));
-          if (user != null) {
-            await _accept(user);
-          }
-        } catch (_) {
-          /* User may sign in explicitly. */
-        }
-      }
-    }
+    // Never auto-trigger Credential Manager / account picker on app launch.
+    // Saved sessions are restored silently via restoreSession(); new users
+    // sign in explicitly by tapping "Continue with Google".
   }
 
   Future<void> _verify(
@@ -197,7 +187,12 @@ class GoogleIdentity implements DriveIdentity {
       }
       final user = _user!;
       final epoch = generation;
-      final grant = await user.authorizationClient.authorizeScopes(scopes);
+      // Check existing Drive grant first to avoid re-prompting when already authorized.
+      final existingGrant = await user.authorizationClient
+          .authorizationForScopes(scopes);
+      final grant =
+          existingGrant ??
+          await user.authorizationClient.authorizeScopes(scopes);
       if (epoch != generation || _user?.id != user.id) {
         throw const VaultFailure(
           'Sign-in stopped because the account changed. Please try again.',

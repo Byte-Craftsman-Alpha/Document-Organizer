@@ -3,40 +3,60 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../app/bootstrap.dart';
 import '../../../core/widgets/app_widgets.dart';
+import '../../../data/cache/preview_cache.dart';
 import '../../../data/device/incoming_share.dart';
 import '../../../domain/models/document.dart';
 import '../../../domain/repositories/live_capabilities.dart';
 import '../providers/document_providers.dart';
 
+String _cacheKey(String id, DateTime? modified) =>
+    '$id::${modified?.millisecondsSinceEpoch ?? 0}';
+
 final documentBytesProvider = FutureProvider.autoDispose
-    .family<DocumentBytes, String>((ref, id) {
+    .family<DocumentBytes, String>((ref, id) async {
       ref.watch(vaultIdentityProvider);
-      ref.watch(
+      final modified = ref.watch(
         documentProvider(id).select((value) => value.valueOrNull?.modifiedAt),
       );
-      return (ref.watch(documentRepositoryProvider) as LiveDocumentRepository)
-          .read(id);
+      final repo = ref.watch(documentRepositoryProvider) as LiveDocumentRepository;
+      final file = await repo.read(id);
+      PreviewCache.instance.put(_cacheKey(id, modified), file.bytes);
+      return file;
     });
+
 final pdfPreviewProvider = FutureProvider.autoDispose.family<Uint8List, String>(
   (ref, id) async {
+    final modified = ref.watch(
+      documentProvider(id).select((value) => value.valueOrNull?.modifiedAt),
+    );
+    final pdfKey = 'pdf::${_cacheKey(id, modified)}';
+    final cached = await PreviewCache.instance.load(pdfKey);
+    if (cached != null) return cached;
     final file = await ref.watch(documentBytesProvider(id).future);
     if (kIsWeb) {
       throw const VaultFailure(
         'Use Open / download to view the PDF in your browser.',
       );
     }
-    return (await IncomingShare.channel.invokeMethod<Uint8List>('renderPdf', {
-      'bytes': file.bytes,
-    }))!;
+    final rendered = (await IncomingShare.channel.invokeMethod<Uint8List>(
+      'renderPdf',
+      {'bytes': file.bytes},
+    ))!;
+    PreviewCache.instance.put(pdfKey, rendered);
+    return rendered;
   },
 );
 
 class LiveFilePreview extends ConsumerWidget {
-  const LiveFilePreview({super.key, required this.document});
+  const LiveFilePreview({super.key, required this.document, this.height});
   final Document document;
+  final double? height;
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final targetHeight = height ?? Metrics.preview;
     final value = ref.watch(documentBytesProvider(document.id));
+    final screenW = MediaQuery.sizeOf(context).width - (Space.lg * 2);
+    final cacheW = PreviewCache.cacheWidthFor(context, screenW.clamp(120, 900));
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -47,10 +67,28 @@ class LiveFilePreview extends ConsumerWidget {
             child: Material(
               color: context.colors.surfaceContainer,
               borderRadius: Corners.card,
+              clipBehavior: Clip.antiAlias,
               child: SizedBox(
-                height: Metrics.preview,
+                height: targetHeight,
                 child: value.when(
-                  loading: () => const SkeletonBox(height: Metrics.preview),
+                  loading: () {
+                    final mem = PreviewCache.instance.get(
+                      document.kind == FileKind.pdf
+                          ? 'pdf::${_cacheKey(document.id, document.modifiedAt)}'
+                          : _cacheKey(document.id, document.modifiedAt),
+                    );
+                    if (mem != null &&
+                        (document.kind.isImage || document.kind == FileKind.pdf)) {
+                      return Image.memory(
+                        mem,
+                        cacheWidth: cacheW,
+                        fit: BoxFit.contain,
+                        gaplessPlayback: true,
+                        semanticLabel: document.title,
+                      );
+                    }
+                    return SkeletonBox(height: targetHeight);
+                  },
                   error: (e, _) => Padding(
                     padding: Space.card,
                     child: Center(
@@ -63,17 +101,30 @@ class LiveFilePreview extends ConsumerWidget {
                     ),
                   ),
                   data: (file) {
-                    Widget image(Uint8List bytes) => ClipRRect(
-                      borderRadius: Corners.card,
-                      child: Image.memory(
-                        bytes,
-                        cacheWidth: Metrics.previewCache,
-                        fit: BoxFit.contain,
-                        semanticLabel: document.title,
-                        errorBuilder: (_, _, _) => const Center(
-                          child: AppText(
-                            'Use Open / download for this image format.',
-                          ),
+                    Widget image(Uint8List bytes) => Image.memory(
+                      bytes,
+                      cacheWidth: cacheW,
+                      fit: BoxFit.contain,
+                      gaplessPlayback: true,
+                      semanticLabel: document.title,
+                      frameBuilder: (context, child, frame, wasSyncLoaded) {
+                        if (wasSyncLoaded) return child;
+                        return Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            SkeletonBox(height: targetHeight),
+                            AnimatedOpacity(
+                              opacity: frame == null ? 0.0 : 1.0,
+                              duration: Motion.of(context, Motion.normal),
+                              curve: Motion.enter,
+                              child: child,
+                            ),
+                          ],
+                        );
+                      },
+                      errorBuilder: (_, _, _) => const Center(
+                        child: AppText(
+                          'Use Open / download for this image format.',
                         ),
                       ),
                     );
@@ -82,8 +133,7 @@ class LiveFilePreview extends ConsumerWidget {
                           .watch(pdfPreviewProvider(document.id))
                           .when(
                             data: image,
-                            loading: () =>
-                                const SkeletonBox(height: Metrics.preview),
+                            loading: () => SkeletonBox(height: targetHeight),
                             error: (_, _) => const Padding(
                               padding: Space.card,
                               child: Center(

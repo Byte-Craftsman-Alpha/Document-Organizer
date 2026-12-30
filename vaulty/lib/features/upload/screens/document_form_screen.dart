@@ -6,9 +6,13 @@ import '../../../app/bootstrap.dart';
 import '../../../core/widgets/app_widgets.dart';
 import '../../../core/widgets/document_tile.dart';
 import '../../../core/utils/format.dart';
+import '../../../data/cache/preview_cache.dart';
+import '../../../data/drive/live_repositories.dart';
 import '../../../domain/models/document.dart';
 import '../../../domain/repositories/document_repository.dart';
 import '../../documents/providers/document_providers.dart';
+import '../../documents/widgets/live_file_preview.dart';
+import '../providers/upload_queue.dart';
 import '../widgets/source_sheet.dart';
 import '../../../domain/repositories/live_capabilities.dart';
 
@@ -64,18 +68,47 @@ class _DocumentFormState extends ConsumerState<_DocumentForm> {
   late final tags = TextEditingController(
     text: widget.original?.tags.join(', ') ?? '',
   );
-  late final uploadText = TextEditingController(text: dateLabel(uploaded));
   late bool renewal = widget.original?.renewalRequired ?? false;
   late DateTime? expiry = widget.original?.expiry;
-  bool busy = false, success = false;
-  double progress = 0;
-  String? error, savedId;
+  bool busy = false, committed = false, initializedOwner = false;
+  String? error;
+  UploadQueueNotifier? _uploadQueue;
+
+  @override
+  void initState() {
+    super.initState();
+    _uploadQueue = ref.read(uploadQueueProvider.notifier);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      // Default "Belongs to" to user's name or "Self" for new documents.
+      if (widget.original == null && !initializedOwner) {
+        initializedOwner = true;
+        final conn = ref.read(accountConnectionProvider).valueOrNull;
+        final defaultName = (conn?.name?.trim().isNotEmpty ?? false)
+            ? conn!.name!.trim()
+            : 'Self';
+        if (owner.text.trim().isEmpty) {
+          setState(() => owner.text = defaultName);
+        }
+      }
+      // Stage preview/upload in background while user fills out details.
+      if (widget.original == null && widget.file != null) {
+        ref
+            .read(uploadQueueProvider.notifier)
+            .stage(newDocumentId, widget.file!);
+      }
+    });
+  }
+
   @override
   void dispose() {
+    if (widget.original == null && !committed && widget.file != null) {
+      // Drop any staged preview/upload silently if the user backed out.
+      _uploadQueue?.cancelStaging(newDocumentId);
+    }
     title.dispose();
     owner.dispose();
     expiryText.dispose();
-    uploadText.dispose();
     tags.dispose();
     super.dispose();
   }
@@ -110,7 +143,7 @@ class _DocumentFormState extends ConsumerState<_DocumentForm> {
         old?.copyWith(
           title: title.text.trim(),
           belongsTo: owner.text.trim(),
-          expiry: expiry,
+          expiry: renewal ? expiry : null,
           renewalRequired: renewal,
           tags: tagValues,
         ) ??
@@ -125,7 +158,16 @@ class _DocumentFormState extends ConsumerState<_DocumentForm> {
           tags: tagValues,
           expiry: renewal ? expiry : null,
         );
-    savedId = doc.id;
+
+    if (old == null) {
+      committed = true;
+      ref.read(uploadQueueProvider.notifier).enqueue(doc, file!);
+      if (mounted) {
+        context.go('/documents');
+      }
+      return;
+    }
+
     setState(() {
       busy = true;
       error = null;
@@ -136,40 +178,24 @@ class _DocumentFormState extends ConsumerState<_DocumentForm> {
         ? auth.connection.vaultIdentity
         : null;
     try {
-      if (old != null) {
-        await controller.save(doc);
-        if (!mounted) return;
-        notice(
-          context,
-          'Changes saved',
-          undo: () async {
-            if (auth is LiveAuthRepository &&
-                auth.connection.vaultIdentity != operationOwner) {
-              return;
-            }
-            try {
-              await controller.save(old);
-            } catch (_) {
-              if (mounted) notice(context, 'Couldn’t undo. Please retry.');
-            }
-          },
-        );
-        if (mounted) context.pop();
-      } else {
-        await for (final value
-            in ref.read(documentRepositoryProvider).upload(doc, file!)) {
-          if (!mounted) return;
-          setState(() => progress = value);
-        }
-        ref.invalidate(documentsProvider);
-        controller.refreshRelated();
-        if (mounted) {
-          setState(() {
-            success = true;
-            savedId = doc.id;
-          });
-        }
-      }
+      await controller.save(doc);
+      if (!mounted) return;
+      notice(
+        context,
+        'Changes saved',
+        undo: () async {
+          if (auth is LiveAuthRepository &&
+              auth.connection.vaultIdentity != operationOwner) {
+            return;
+          }
+          try {
+            await controller.save(old);
+          } catch (_) {
+            if (mounted) notice(context, 'Couldn’t undo. Please retry.');
+          }
+        },
+      );
+      if (mounted) context.pop();
     } catch (e) {
       if (mounted) {
         setState(
@@ -183,35 +209,80 @@ class _DocumentFormState extends ConsumerState<_DocumentForm> {
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
-    if (success) {
-      return AppPage(
-        title: 'Safely in your vault.',
-        subtitle: 'One less thing to keep track of.',
+  Widget _selectedFileCard(BuildContext context, SelectedFile file) {
+    final canPreview = file is PickedDocument && file.kind.isImage;
+    final thumbW = Metrics.thumbnail;
+    final cacheW = PreviewCache.cacheWidthFor(context, thumbW);
+    return AppCard(
+      padding: const EdgeInsets.all(Space.sm + 2),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          EmptyState(
-            title: title.text,
-            message: ref.watch(liveModeProvider)
-                ? 'Your document is stored in your own Google Drive.'
-                : 'Mock upload complete. No file was sent to Drive.',
-            icon: AppIcons.check,
-            action: AppButton(
-              label: 'View document',
-              onPressed: () {
-                final target = savedId ?? newDocumentId;
-                ref.invalidate(documentsProvider);
-                if (target.isNotEmpty) {
-                  context.go('/document/$target');
-                } else {
-                  context.go('/documents');
-                }
-              },
+          Material(
+            color: context.colors.surfaceContainer,
+            borderRadius: Corners.thumb,
+            clipBehavior: Clip.antiAlias,
+            child: SizedBox(
+              width: thumbW,
+              height: thumbW,
+              child: canPreview
+                  ? Image.memory(
+                      file.bytes,
+                      cacheWidth: cacheW,
+                      fit: BoxFit.cover,
+                      gaplessPlayback: true,
+                      errorBuilder: (_, _, _) =>
+                          const Icon(AppIcons.image),
+                    )
+                  : Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          file.kind.isImage
+                              ? AppIcons.image
+                              : AppIcons.document,
+                          color: context.colors.primary,
+                        ),
+                        Text(
+                          file.kind.name.toUpperCase(),
+                          style: context.type.labelSmall?.copyWith(
+                            fontSize: 10,
+                            color: context.tokens.muted,
+                          ),
+                        ),
+                      ],
+                    ),
+            ),
+          ),
+          const SizedBox(width: Space.sm),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  file.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: context.type.bodyLarge?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                AppText(
+                  '${bytesLabel(file.sizeBytes)} · ${file.kind.name.toUpperCase()} · Added ${dateLabel(uploaded)}',
+                  style: context.mutedCaption,
+                ),
+              ],
             ),
           ),
         ],
-      );
-    }
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
     if (widget.original == null && widget.file == null) {
       return AppPage(
         title: 'Add a document',
@@ -239,6 +310,9 @@ class _DocumentFormState extends ConsumerState<_DocumentForm> {
       key: form,
       child: ListView(
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        physics: const BouncingScrollPhysics(
+          parent: AlwaysScrollableScrollPhysics(),
+        ),
         padding: Space.page,
         children: [
           if (widget.original == null) ...[
@@ -246,67 +320,90 @@ class _DocumentFormState extends ConsumerState<_DocumentForm> {
               'A home for the important things.',
               style: context.type.displaySmall,
             ),
-            const SizedBox(height: Space.lg),
+            const SizedBox(height: Space.md),
           ],
-          if (widget.original != null)
-            DocumentThumbnail(document: widget.original!, hero: false)
-          else
-            AppCard(
-              child: Row(
-                children: [
-                  const Icon(AppIcons.document),
-                  const SizedBox(width: Space.sm),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(widget.file!.name),
-                        AppText(
-                          '${bytesLabel(widget.file!.sizeBytes)} · Selected file',
-                          style: context.mutedCaption,
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
+          if (widget.original != null) ...[
+            if (ref.watch(liveModeProvider))
+              LiveFilePreview(document: widget.original!, height: 170)
+            else
+              DocumentThumbnail(
+                document: widget.original!,
+                hero: false,
+                large: true,
+                height: 150,
               ),
+            const SizedBox(height: Space.xs),
+            AppText(
+              '${widget.original!.kind.name.toUpperCase()} · ${bytesLabel(widget.original!.sizeBytes)} · Uploaded ${dateLabel(uploaded)}',
+              style: context.mutedCaption,
             ),
+          ] else
+            _selectedFileCard(context, widget.file!),
           const SizedBox(height: Space.lg),
           AbsorbPointer(
             absorbing: busy,
             child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 AppTextField(
                   label: 'Document title *',
+                  hint: 'Enter document title',
                   controller: title,
                   validator: (v) => (v?.trim().isEmpty ?? true)
                       ? 'A title is required.'
                       : null,
                 ),
                 const SizedBox(height: Space.md),
-                Autocomplete<String>(
-                  initialValue: TextEditingValue(text: owner.text),
-                  optionsBuilder: (value) => suggestions.where(
-                    (s) => s.toLowerCase().contains(value.text.toLowerCase()),
-                  ),
-                  onSelected: (v) => owner.text = v,
-                  fieldViewBuilder: (context, controller, focus, onSubmitted) =>
-                      TextFormField(
-                        controller: controller,
-                        focusNode: focus,
-                        onChanged: (v) => owner.text = v,
-                        onFieldSubmitted: (_) => onSubmitted(),
-                        decoration: InputDecoration(
-                          labelText: context.tr('Belongs to *'),
-                          hintText: context.tr('Person, vehicle or property'),
-                        ),
-                        validator: (v) => (v?.trim().isEmpty ?? true)
-                            ? 'Tell us who or what this belongs to.'
-                            : null,
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(
+                        left: 2,
+                        bottom: Space.xxs + 2,
                       ),
+                      child: AppText(
+                        'Belongs to *',
+                        style: context.type.labelMedium?.copyWith(
+                          color: context.tokens.muted,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                    Autocomplete<String>(
+                      key: ValueKey('owner-$initializedOwner'),
+                      initialValue: TextEditingValue(text: owner.text),
+                      optionsBuilder: (value) => suggestions.where(
+                        (s) => s.toLowerCase().contains(
+                          value.text.toLowerCase(),
+                        ),
+                      ),
+                      onSelected: (v) => owner.text = v,
+                      fieldViewBuilder:
+                          (context, controller, focus, onSubmitted) =>
+                              TextFormField(
+                                controller: controller,
+                                focusNode: focus,
+                                onChanged: (v) => owner.text = v,
+                                onFieldSubmitted: (_) => onSubmitted(),
+                                decoration: InputDecoration(
+                                  hintText: context.tr(
+                                    'Person, vehicle or property',
+                                  ),
+                                ),
+                                validator: (v) => (v?.trim().isEmpty ?? true)
+                                    ? 'Tell us who or what this belongs to.'
+                                    : null,
+                              ),
+                    ),
+                  ],
                 ),
                 const SizedBox(height: Space.md),
-                AppPress(
+                AppCard(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: Space.xs,
+                    vertical: Space.xxs,
+                  ),
                   child: SwitchListTile(
                     title: const AppText('Renewal required?'),
                     subtitle: const AppText('Keep the expiry date in sight.'),
@@ -322,6 +419,7 @@ class _DocumentFormState extends ConsumerState<_DocumentForm> {
                           padding: const EdgeInsets.only(top: Space.md),
                           child: AppTextField(
                             label: 'Expiry date *',
+                            hint: 'Choose expiry date',
                             controller: expiryText,
                             readOnly: true,
                             icon: AppIcons.calendar,
@@ -339,13 +437,6 @@ class _DocumentFormState extends ConsumerState<_DocumentForm> {
                   hint: 'personal, renewal',
                   controller: tags,
                 ),
-                const SizedBox(height: Space.md),
-                AppTextField(
-                  label: 'Date of upload',
-                  controller: uploadText,
-                  readOnly: true,
-                  icon: AppIcons.calendar,
-                ),
               ],
             ),
           ),
@@ -355,14 +446,9 @@ class _DocumentFormState extends ConsumerState<_DocumentForm> {
             const SizedBox(height: Space.md),
           ],
           if (busy) ...[
-            StatBar(value: progress, label: 'Upload progress'),
+            const LinearProgressIndicator(),
             const SizedBox(height: Space.sm),
-            AppText(
-              widget.original == null
-                  ? 'Adding to your vault… ${(progress * 100).round()}%'
-                  : 'Saving changes…',
-              style: context.mutedCaption,
-            ),
+            AppText('Saving changes…', style: context.mutedCaption),
             const SizedBox(height: Space.md),
           ],
           AppButton(
@@ -370,11 +456,11 @@ class _DocumentFormState extends ConsumerState<_DocumentForm> {
             icon: AppIcons.check,
             onPressed: busy ? null : submit,
           ),
-          const SizedBox(height: Space.lg),
+          const SizedBox(height: Space.md),
           AppText(
             ref.watch(liveModeProvider)
-                ? 'Uploads go directly to your private Google Drive app folder.'
-                : 'UI demo · Google Drive storage is not connected.',
+                ? 'Uploads queue in the background and go to your private Google Drive app folder.'
+                : 'UI demo · Uploads queue locally in the background.',
             style: context.mutedCaption,
           ),
         ],

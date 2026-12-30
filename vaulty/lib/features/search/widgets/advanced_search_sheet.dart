@@ -115,10 +115,9 @@ class _AdvancedSearchSheetState extends ConsumerState<AdvancedSearchSheet> {
       children: [
         AppText('A more precise search.', style: context.type.displaySmall),
         const SizedBox(height: Space.lg),
-        DropdownButtonFormField<FileKind>(
-          initialValue: kind,
-          isExpanded: true,
-          decoration: InputDecoration(labelText: context.tr('File type')),
+        AppDropdownField<FileKind>(
+          value: kind,
+          label: 'File type',
           items: [
             const DropdownMenuItem(value: null, child: AppText('Any type')),
             ...FileKind.values.map(
@@ -129,10 +128,9 @@ class _AdvancedSearchSheetState extends ConsumerState<AdvancedSearchSheet> {
           onChanged: (v) => setState(() => kind = v),
         ),
         const SizedBox(height: Space.md),
-        DropdownButtonFormField<String>(
-          initialValue: owner,
-          isExpanded: true,
-          decoration: InputDecoration(labelText: context.tr('Belongs to')),
+        AppDropdownField<String>(
+          value: owner,
+          label: 'Belongs to',
           items: [
             const DropdownMenuItem(value: null, child: AppText('Anyone')),
             ...ref
@@ -156,11 +154,9 @@ class _AdvancedSearchSheetState extends ConsumerState<AdvancedSearchSheet> {
           onClear: () => setState(() => expiry = null),
         ),
         const SizedBox(height: Space.md),
-        DropdownButtonFormField<bool>(
-          initialValue: renewal,
-          decoration: InputDecoration(
-            labelText: context.tr('Renewal required'),
-          ),
+        AppDropdownField<bool>(
+          value: renewal,
+          label: 'Renewal required',
           items: const [
             DropdownMenuItem(value: null, child: AppText('Either')),
             DropdownMenuItem(value: true, child: AppText('Yes')),
@@ -170,9 +166,9 @@ class _AdvancedSearchSheetState extends ConsumerState<AdvancedSearchSheet> {
         ),
         const SizedBox(height: Space.md),
         if (!ref.watch(liveModeProvider))
-          DropdownButtonFormField<bool>(
-            initialValue: shared,
-            decoration: InputDecoration(labelText: context.tr('Sharing')),
+          AppDropdownField<bool>(
+            value: shared,
+            label: 'Sharing',
             items: const [
               DropdownMenuItem(value: null, child: AppText('Either')),
               DropdownMenuItem(value: true, child: AppText('Shared')),
@@ -212,9 +208,9 @@ class _AdvancedSearchSheetState extends ConsumerState<AdvancedSearchSheet> {
           controller: tags,
         ),
         const SizedBox(height: Space.md),
-        DropdownButtonFormField<DocumentSort>(
-          initialValue: sort,
-          decoration: InputDecoration(labelText: context.tr('Sort results')),
+        AppDropdownField<DocumentSort>(
+          value: sort,
+          label: 'Sort results',
           items: DocumentSort.values
               .map(
                 (s) =>

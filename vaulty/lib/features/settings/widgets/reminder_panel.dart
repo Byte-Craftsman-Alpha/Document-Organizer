@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../../core/widgets/app_widgets.dart';
 import '../../../core/utils/format.dart';
+import '../../../data/device/device_services.dart';
 import '../../../data/device/renewal_bridge.dart';
 
 class ReminderPanel extends StatefulWidget {
@@ -42,6 +43,21 @@ class _ReminderPanelState extends State<ReminderPanel>
     if (busy) return;
     setState(() => busy = true);
     try {
+      await refresh();
+      var allowed = status?['allowed'] == true;
+      if (!allowed) {
+        allowed = await DeviceServices().enableReminders();
+        await refresh();
+      }
+      if (!allowed) {
+        if (mounted) {
+          notice(
+            context,
+            'Notifications are blocked. Enable them in Android app settings.',
+          );
+        }
+        return;
+      }
       if (test) {
         await RenewalBridge.instance.test();
       } else {
@@ -58,7 +74,7 @@ class _ReminderPanelState extends State<ReminderPanel>
       if (mounted) {
         notice(
           context,
-          'Couldn’t run notifications. Check Android notification settings.',
+          'Couldn’t send notification. Check Android notification settings.',
         );
       }
     } finally {

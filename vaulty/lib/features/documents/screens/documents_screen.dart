@@ -1,15 +1,18 @@
-import '../widgets/quick_share_button.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import '../../../core/utils/format.dart';
 import '../../../core/widgets/app_widgets.dart';
 import '../../../core/widgets/document_tile.dart';
 import '../../../domain/models/document.dart';
 import '../../../domain/models/search_filter.dart';
-import '../providers/document_providers.dart';
-import '../providers/collection_providers.dart';
-import '../widgets/document_actions.dart';
+import '../../settings/providers/ui_preferences.dart';
 import '../../upload/widgets/source_sheet.dart';
+import '../providers/collection_providers.dart';
+import '../providers/document_providers.dart';
+import '../widgets/document_actions.dart';
+import '../widgets/quick_share_button.dart';
 
 class DocumentsScreen extends ConsumerStatefulWidget {
   const DocumentsScreen({super.key});
@@ -35,18 +38,35 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen>
     super.dispose();
   }
 
-  bool grid = false, refreshing = false;
+  bool refreshing = false;
   final selected = <String>{};
   final seen = <String>{};
   void toggle(String id) => setState(() {
     if (!selected.add(id)) selected.remove(id);
   });
+
+  IconData _viewIcon(DocumentViewMode mode) => switch (mode) {
+    DocumentViewMode.list => Icons.view_list_rounded,
+    DocumentViewMode.tiles => Icons.view_agenda_outlined,
+    DocumentViewMode.grid => AppIcons.grid,
+    DocumentViewMode.compact => Icons.view_headline_rounded,
+  };
+
+  String _viewLabel(DocumentViewMode mode) => switch (mode) {
+    DocumentViewMode.list => 'List',
+    DocumentViewMode.tiles => 'Tiles',
+    DocumentViewMode.grid => 'Grid',
+    DocumentViewMode.compact => 'Compact',
+  };
+
   @override
   Widget build(BuildContext context) {
     ref.listen(quickTypeProvider, (_, _) => animateChange());
     ref.listen(quickSortProvider, (_, _) => animateChange());
     final value = ref.watch(visibleDocumentsProvider);
     final kind = ref.watch(quickTypeProvider);
+    final viewMode = ref.watch(uiPreferencesProvider).documentView;
+    final query = ref.watch(quickQueryProvider);
     return Scaffold(
       appBar: AppBar(
         title: AppText(
@@ -89,10 +109,17 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen>
               }
             },
             child: CustomScrollView(
-              physics: const AlwaysScrollableScrollPhysics(),
+              physics: const BouncingScrollPhysics(
+                parent: AlwaysScrollableScrollPhysics(),
+              ),
               slivers: [
                 SliverPadding(
-                  padding: Space.page,
+                  padding: const EdgeInsets.fromLTRB(
+                    Space.lg,
+                    Space.md,
+                    Space.lg,
+                    Space.sm,
+                  ),
                   sliver: SliverToBoxAdapter(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -101,20 +128,23 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen>
                           'Your documents',
                           style: context.type.displaySmall,
                         ),
-                        const SizedBox(height: Space.xs),
+                        const SizedBox(height: Space.xxs),
                         AppText(
                           'The important things, all together.',
                           style: context.mutedBody,
                         ),
-                        const SizedBox(height: Space.lg),
+                        const SizedBox(height: Space.md),
                         AppTextField(
                           label: 'Find a document',
+                          hint: 'Filter by title, owner, or tag…',
+                          showLabel: false,
                           icon: AppIcons.search,
                           onChanged: (v) =>
                               ref.read(quickQueryProvider.notifier).state = v,
                         ),
                         const SizedBox(height: Space.sm),
                         SingleChildScrollView(
+                          physics: const BouncingScrollPhysics(),
                           scrollDirection: Axis.horizontal,
                           child: Row(
                             children: [
@@ -145,12 +175,12 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen>
                             ],
                           ),
                         ),
-                        const SizedBox(height: Space.sm),
+                        const SizedBox(height: Space.xs),
                         Row(
                           children: [
                             Expanded(
                               child: AppText(
-                                '${value.valueOrNull?.length ?? '—'} documents',
+                                '${value.valueOrNull?.length ?? '—'} ${(value.valueOrNull?.length ?? 0) == 1 ? 'document' : 'documents'}',
                                 style: context.mutedCaption,
                               ),
                             ),
@@ -171,15 +201,38 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen>
                                     .toList(),
                               ),
                             ),
-                            AppIconButton(
-                              label: grid ? 'Switch to list' : 'Switch to grid',
-                              icon: grid
-                                  ? AppIcons.list
-                                  : AppIcons.grid,
-                              onPressed: () {
-                                animateChange();
-                                setState(() => grid = !grid);
-                              },
+                            AppPress(
+                              child: PopupMenuButton<DocumentViewMode>(
+                                tooltip: context.tr('Change layout'),
+                                icon: Icon(_viewIcon(viewMode)),
+                                onSelected: (mode) {
+                                  HapticFeedback.selectionClick();
+                                  animateChange();
+                                  ref
+                                      .read(uiPreferencesProvider.notifier)
+                                      .save(documentView: mode);
+                                },
+                                itemBuilder: (_) => DocumentViewMode.values
+                                    .map(
+                                      (mode) => PopupMenuItem(
+                                        value: mode,
+                                        child: Row(
+                                          children: [
+                                            Icon(
+                                              _viewIcon(mode),
+                                              size: 18,
+                                              color: mode == viewMode
+                                                  ? context.colors.primary
+                                                  : context.tokens.muted,
+                                            ),
+                                            const SizedBox(width: Space.sm),
+                                            AppText(_viewLabel(mode)),
+                                          ],
+                                        ),
+                                      ),
+                                    )
+                                    .toList(),
+                              ),
                             ),
                           ],
                         ),
@@ -224,80 +277,97 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen>
                         ),
                       );
                     }
-                    Widget item(BuildContext context, int i) {
+
+                    Widget wrapSwipe(Document d, Widget child) => Dismissible(
+                      key: ValueKey('swipe-${d.id}'),
+                      dismissThresholds: const {
+                        DismissDirection.startToEnd: 0.28,
+                        DismissDirection.endToStart: 0.28,
+                      },
+                      movementDuration: Motion.normal,
+                      background: const _SwipeBackground(share: true),
+                      secondaryBackground: const _SwipeBackground(share: false),
+                      confirmDismiss: (direction) async {
+                        HapticFeedback.mediumImpact();
+                        if (direction == DismissDirection.startToEnd) {
+                          await quickShare(context, ref, d.id);
+                        } else {
+                          await trashDocuments(context, ref, {d.id});
+                        }
+                        return false;
+                      },
+                      child: child,
+                    );
+
+                    Widget buildItem(BuildContext context, int i) {
                       final d = docs[i];
                       final firstAppearance = seen.add(d.id);
-                      final tile = grid
-                          ? AppCard(
-                              onTap: () => selected.isEmpty
-                                  ? context.push('/document/${d.id}')
-                                  : toggle(d.id),
-                              child: GestureDetector(
-                                onLongPress: () => toggle(d.id),
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Row(
-                                      children: [
-                                        DocumentThumbnail(document: d),
-                                        const Spacer(),
-                                        if (selected.isEmpty)
-                                          QuickShareButton(id: d.id),
-                                        if (selected.contains(d.id))
-                                          const Icon(
-                                            AppIcons.check,
-                                          ),
-                                      ],
-                                    ),
-                                    const SizedBox(height: Space.md),
-                                    Text(
-                                      d.title,
-                                      style: context.type.titleMedium,
-                                      maxLines: Metrics.gridTitleLines,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                    const SizedBox(height: Space.xs),
-                                    Text(
-                                      d.belongsTo,
-                                      style: context.mutedCaption,
-                                      maxLines: Metrics.gridOwnerLines,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                    const SizedBox(height: Space.sm),
-                                    ExpiryPill(document: d),
-                                  ],
+                      final isSelected = selected.contains(d.id);
+                      void onTap() => selected.isEmpty
+                          ? context.push('/document/${d.id}')
+                          : toggle(d.id);
+
+                      final Widget tile = switch (viewMode) {
+                        DocumentViewMode.grid => _GridCard(
+                          document: d,
+                          selected: isSelected,
+                          onTap: onTap,
+                          onLongPress: () => toggle(d.id),
+                          trailing: selected.isEmpty
+                              ? QuickShareButton(id: d.id)
+                              : Icon(
+                                  AppIcons.check,
+                                  color: context.colors.primary,
                                 ),
-                              ),
-                            )
-                          : Dismissible(
-                              key: ValueKey(d.id),
-                              background: const _SwipeBackground(share: true),
-                              secondaryBackground: const _SwipeBackground(
-                                share: false,
-                              ),
-                              confirmDismiss: (direction) async {
-                                if (direction == DismissDirection.startToEnd) {
-                                  await quickShare(context, ref, d.id);
-                                } else {
-                                  await trashDocuments(context, ref, {d.id});
-                                }
-                                return false;
-                              },
-                              child: DocumentTile(
-                                document: d,
-                                trailing: selected.isEmpty
-                                    ? QuickShareButton(id: d.id)
-                                    : null,
-                                selected: selected.contains(d.id),
-                                query: ref.watch(quickQueryProvider),
-                                onTap: () => selected.isEmpty
-                                    ? context.push('/document/${d.id}')
-                                    : toggle(d.id),
-                                onLongPress: () => toggle(d.id),
-                              ),
-                            );
+                        ),
+                        DocumentViewMode.tiles => wrapSwipe(
+                          d,
+                          _FeatureTileCard(
+                            document: d,
+                            selected: isSelected,
+                            query: query,
+                            onTap: onTap,
+                            onLongPress: () => toggle(d.id),
+                            trailing: selected.isEmpty
+                                ? QuickShareButton(id: d.id)
+                                : null,
+                          ),
+                        ),
+                        DocumentViewMode.compact => wrapSwipe(
+                          d,
+                          DocumentTile(
+                            document: d,
+                            compact: true,
+                            trailing: selected.isEmpty
+                                ? QuickShareButton(id: d.id)
+                                : null,
+                            selected: isSelected,
+                            query: query,
+                            onTap: onTap,
+                            onLongPress: () => toggle(d.id),
+                          ),
+                        ),
+                        DocumentViewMode.list => wrapSwipe(
+                          d,
+                          DocumentTile(
+                            document: d,
+                            trailing: selected.isEmpty
+                                ? QuickShareButton(id: d.id)
+                                : null,
+                            selected: isSelected,
+                            query: query,
+                            onTap: onTap,
+                            onLongPress: () => toggle(d.id),
+                          ),
+                        ),
+                      };
+
                       return Padding(
-                        padding: const EdgeInsets.only(bottom: Space.sm),
+                        padding: EdgeInsets.only(
+                          bottom: viewMode == DocumentViewMode.compact
+                              ? Space.xs
+                              : Space.sm,
+                        ),
                         child: Reveal(
                           key: ValueKey('reveal-${d.id}'),
                           index: firstAppearance ? i : 0,
@@ -311,7 +381,7 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen>
                       padding: const EdgeInsets.symmetric(horizontal: Space.lg),
                       sliver: SliverLayoutBuilder(
                         builder: (context, constraints) =>
-                            grid &&
+                            viewMode == DocumentViewMode.grid &&
                                 constraints.crossAxisExtent >=
                                     Metrics.gridBreakpoint
                             ? SliverGrid.builder(
@@ -326,17 +396,17 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen>
                                           ).scale(1),
                                       crossAxisSpacing: Space.sm,
                                     ),
-                                itemBuilder: item,
+                                itemBuilder: buildItem,
                               )
                             : SliverList.builder(
                                 itemCount: docs.length,
-                                itemBuilder: item,
+                                itemBuilder: buildItem,
                               ),
                       ),
                     );
                   },
                 ),
-                const SliverToBoxAdapter(child: SizedBox(height: Space.xl)),
+                const SliverToBoxAdapter(child: SizedBox(height: Space.xl * 2)),
               ],
             ),
           ),
@@ -346,21 +416,212 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen>
   }
 }
 
+class _GridCard extends StatelessWidget {
+  const _GridCard({
+    required this.document,
+    required this.selected,
+    required this.onTap,
+    required this.onLongPress,
+    required this.trailing,
+  });
+  final Document document;
+  final bool selected;
+  final VoidCallback onTap, onLongPress;
+  final Widget trailing;
+  @override
+  Widget build(BuildContext context) => AppPress(
+    child: Card(
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: Corners.card,
+        side: selected
+            ? BorderSide(color: context.colors.primary, width: 1.5)
+            : BorderSide(
+                color: context.colors.outlineVariant.withValues(alpha: 0.55),
+              ),
+      ),
+      child: InkWell(
+        onTap: onTap,
+        onLongPress: onLongPress,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  DocumentThumbnail(
+                    document: document,
+                    hero: true,
+                    width: double.infinity,
+                    height: double.infinity,
+                  ),
+                  Positioned(
+                    top: Space.xs,
+                    right: Space.xs,
+                    child: Material(
+                      color: context.colors.surface.withValues(alpha: 0.85),
+                      borderRadius: Corners.pill,
+                      child: trailing,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.all(Space.sm),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    document.title,
+                    style: context.type.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '${document.belongsTo} · ${bytesLabel(document.sizeBytes)}',
+                    style: context.mutedCaption,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const SizedBox(height: Space.xs - 2),
+                  ExpiryPill(document: document),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+class _FeatureTileCard extends StatelessWidget {
+  const _FeatureTileCard({
+    required this.document,
+    required this.selected,
+    required this.query,
+    required this.onTap,
+    required this.onLongPress,
+    this.trailing,
+  });
+  final Document document;
+  final bool selected;
+  final String query;
+  final VoidCallback onTap, onLongPress;
+  final Widget? trailing;
+  @override
+  Widget build(BuildContext context) => AppPress(
+    child: Card(
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: Corners.card,
+        side: selected
+            ? BorderSide(color: context.colors.primary, width: 1.5)
+            : BorderSide(
+                color: context.colors.outlineVariant.withValues(alpha: 0.55),
+              ),
+      ),
+      child: InkWell(
+        onTap: onTap,
+        onLongPress: onLongPress,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            DocumentThumbnail(
+              document: document,
+              hero: true,
+              width: double.infinity,
+              height: 124,
+            ),
+            Padding(
+              padding: const EdgeInsets.all(Space.sm + 2),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        HighlightedText(
+                          document.title,
+                          query: query,
+                          maxLines: 2,
+                          style: context.type.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '${document.belongsTo} · ${document.kind.name.toUpperCase()} · ${bytesLabel(document.sizeBytes)}',
+                          style: context.mutedCaption,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        const SizedBox(height: Space.xs),
+                        ExpiryPill(document: document),
+                      ],
+                    ),
+                  ),
+                  ?trailing,
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
 class _SwipeBackground extends StatelessWidget {
   const _SwipeBackground({required this.share});
   final bool share;
   @override
-  Widget build(BuildContext context) => Container(
-    padding: Space.page,
-    alignment: share ? Alignment.centerLeft : Alignment.centerRight,
-    decoration: BoxDecoration(
-      color: share ? context.colors.primaryContainer : context.tokens.danger,
-      borderRadius: Corners.card,
-    ),
-    child: Icon(
-      share ? AppIcons.share : AppIcons.trash,
-      semanticLabel: share ? 'Share' : 'Move to Trash',
-      color: context.tokens.statusInk,
-    ),
-  );
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final bg = share
+        ? (isDark ? const Color(0xFF284637) : const Color(0xFFD9F0E3))
+        : (isDark ? const Color(0xFF5A2A27) : const Color(0xFFF9D7D4));
+    final fg = share
+        ? (isDark ? const Color(0xFF9DE0BE) : const Color(0xFF1D5C3C))
+        : (isDark ? const Color(0xFFFFB4AC) : const Color(0xFF8C2620));
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 1),
+      padding: const EdgeInsets.symmetric(horizontal: Space.lg),
+      alignment: share ? Alignment.centerLeft : Alignment.centerRight,
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: Corners.card,
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (!share) ...[
+            Text(
+              'Trash',
+              style: context.type.labelLarge?.copyWith(color: fg),
+            ),
+            const SizedBox(width: Space.xs),
+          ],
+          Icon(
+            share ? AppIcons.share : AppIcons.trash,
+            semanticLabel: share ? 'Share' : 'Move to Trash',
+            color: fg,
+          ),
+          if (share) ...[
+            const SizedBox(width: Space.xs),
+            Text(
+              'Share',
+              style: context.type.labelLarge?.copyWith(color: fg),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
 }

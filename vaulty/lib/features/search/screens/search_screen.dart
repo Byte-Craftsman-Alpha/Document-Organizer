@@ -1,4 +1,3 @@
-import '../../documents/widgets/quick_share_button.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -7,6 +6,7 @@ import '../../../app/bootstrap.dart';
 import '../../../core/widgets/app_widgets.dart';
 import '../../../core/widgets/document_tile.dart';
 import '../../../domain/models/search_filter.dart';
+import '../../documents/widgets/quick_share_button.dart';
 import '../providers/search_providers.dart';
 import '../widgets/advanced_search_sheet.dart';
 
@@ -28,7 +28,8 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   void change(String q) {
     debounce?.cancel();
-    debounce = Timer(Motion.normal, () {
+    // Instant local feedback with tiny debounce to avoid unnecessary rebuilds.
+    debounce = Timer(const Duration(milliseconds: 90), () {
       ref.read(searchQueryProvider.notifier).state = q;
     });
   }
@@ -36,13 +37,15 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   void search(String q) {
     debounce?.cancel();
     text.text = q;
+    text.selection = TextSelection.collapsed(offset: q.length);
     ref.read(searchQueryProvider.notifier).state = q;
-    remember(q);
+    if (q.trim().isNotEmpty) remember(q.trim());
   }
 
   Future<void> remember(String q) async {
+    if (q.trim().isEmpty) return;
     try {
-      await ref.read(searchRepositoryProvider).remember(q);
+      await ref.read(searchRepositoryProvider).remember(q.trim());
       if (mounted) ref.invalidate(recentSearchesProvider);
     } catch (_) {
       if (mounted) notice(context, 'Couldn’t remember this search.');
@@ -99,13 +102,22 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final filter = ref.watch(searchFilterProvider),
-        query = ref.watch(searchQueryProvider);
+    final filter = ref.watch(searchFilterProvider);
+    final query = ref.watch(searchQueryProvider);
     final result = ref.watch(searchResultsProvider);
+    final suggestions = ref.watch(searchSuggestionsProvider);
+    final recent = ref.watch(recentSearchesProvider).valueOrNull ?? const [];
+    final saved = ref.watch(savedSearchesProvider).valueOrNull ?? const [];
+
     return Scaffold(
       appBar: AppBar(
         title: const AppText('Search your vault'),
         actions: [
+          AppIconButton(
+            label: 'Save current search',
+            icon: AppIcons.copy,
+            onPressed: save,
+          ),
           AppIconButton(
             label: 'Advanced filters',
             icon: AppIcons.settings,
@@ -114,27 +126,46 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
         ],
       ),
       body: CustomScrollView(
+        physics: const BouncingScrollPhysics(
+          parent: AlwaysScrollableScrollPhysics(),
+        ),
         slivers: [
           SliverPadding(
-            padding: Space.page,
+            padding: const EdgeInsets.fromLTRB(
+              Space.lg,
+              Space.sm,
+              Space.lg,
+              Space.md,
+            ),
             sliver: SliverToBoxAdapter(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   AppTextField(
                     label: 'Title, person or tag',
+                    hint: 'Search title, owner, type or tag…',
+                    showLabel: false,
                     controller: text,
                     icon: AppIcons.search,
                     autofocus: false,
                     onChanged: change,
                     onSubmitted: search,
+                    suffix: text.text.isNotEmpty
+                        ? IconButton(
+                            tooltip: 'Clear',
+                            icon: const Icon(AppIcons.close, size: 18),
+                            onPressed: () {
+                              text.clear();
+                              search('');
+                            },
+                          )
+                        : null,
                   ),
-                  const SizedBox(height: Space.sm),
-                  AnimatedSize(
-                    duration: Motion.of(context, Motion.normal),
-                    curve: Motion.enter,
-                    child: Wrap(
+                  if (filter.labels.isNotEmpty) ...[
+                    const SizedBox(height: Space.sm),
+                    Wrap(
                       spacing: Space.xs,
+                      runSpacing: Space.xs,
                       children: filter.labels.entries
                           .map(
                             (e) => AppChip(
@@ -149,66 +180,65 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                           )
                           .toList(),
                     ),
-                  ),
-                  const SizedBox(height: Space.md),
-                  SectionHeader(
-                    'Saved searches',
-                    action: AppIconButton(
-                      label: 'Save current search',
-                      icon: AppIcons.copy,
-                      onPressed: save,
+                  ],
+                  if (suggestions.isNotEmpty) ...[
+                    const SizedBox(height: Space.md),
+                    AppText(
+                      query.isEmpty ? 'Suggestions' : 'Matching suggestions',
+                      style: context.mutedCaption,
                     ),
-                  ),
-                  AsyncPanel(
-                    value: ref.watch(savedSearchesProvider),
-                    onRetry: () => ref.invalidate(savedSearchesProvider),
-                    builder: (saved) => saved.isEmpty
-                        ? AppText(
-                            'Save useful filters for next time.',
-                            style: context.mutedCaption,
+                    const SizedBox(height: Space.xs),
+                    SingleChildScrollView(
+                      physics: const BouncingScrollPhysics(),
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          for (final s in suggestions)
+                            Padding(
+                              padding: const EdgeInsets.only(right: Space.xs),
+                              child: AppChip(label: s, onTap: () => search(s)),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  if (saved.isNotEmpty && query.isEmpty) ...[
+                    const SizedBox(height: Space.md),
+                    const SectionHeader('Saved searches'),
+                    Wrap(
+                      spacing: Space.xs,
+                      runSpacing: Space.xs,
+                      children: saved
+                          .map(
+                            (s) => AppChip(
+                              label: s.name,
+                              onTap: () {
+                                ref.read(searchFilterProvider.notifier).state =
+                                    s.filter;
+                                search(s.query);
+                              },
+                            ),
                           )
-                        : Wrap(
-                            spacing: Space.xs,
-                            children: saved
-                                .map(
-                                  (s) => AppChip(
-                                    label: s.name,
-                                    onTap: () {
-                                      ref
-                                          .read(searchFilterProvider.notifier)
-                                          .state = s
-                                          .filter;
-                                      search(s.query);
-                                    },
-                                  ),
-                                )
-                                .toList(),
-                          ),
-                  ),
+                          .toList(),
+                    ),
+                  ],
+                  if (recent.isNotEmpty && query.isEmpty) ...[
+                    const SizedBox(height: Space.md),
+                    const SectionHeader('Recent searches'),
+                    Wrap(
+                      spacing: Space.xs,
+                      runSpacing: Space.xs,
+                      children: recent
+                          .map((q) => AppChip(label: q, onTap: () => search(q)))
+                          .toList(),
+                    ),
+                  ],
                   const SizedBox(height: Space.md),
-                  const SectionHeader('Recent searches'),
-                  AsyncPanel(
-                    value: ref.watch(recentSearchesProvider),
-                    onRetry: () => ref.invalidate(recentSearchesProvider),
-                    builder: (recent) => recent.isEmpty
-                        ? AppText(
-                            'Your recent searches will appear here.',
-                            style: context.mutedCaption,
-                          )
-                        : Wrap(
-                            spacing: Space.xs,
-                            children: recent
-                                .map(
-                                  (q) =>
-                                      AppChip(label: q, onTap: () => search(q)),
-                                )
-                                .toList(),
-                          ),
-                  ),
-                  const SizedBox(height: Space.lg),
                   AppText(
-                    '${result.valueOrNull?.length ?? '…'} results',
-                    style: context.type.titleMedium,
+                    '${result.valueOrNull?.length ?? '…'} ${(result.valueOrNull?.length ?? 0) == 1 ? 'result' : 'results'}',
+                    style: context.type.titleSmall?.copyWith(
+                      color: context.tokens.muted,
+                    ),
                   ),
                 ],
               ),
@@ -245,7 +275,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                     ),
                   )
                 : SliverPadding(
-                    padding: Space.page,
+                    padding: const EdgeInsets.symmetric(horizontal: Space.lg),
                     sliver: SliverList.builder(
                       itemCount: docs.length,
                       itemBuilder: (context, index) => Padding(
@@ -263,6 +293,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                     ),
                   ),
           ),
+          const SliverToBoxAdapter(child: SizedBox(height: Space.xl)),
         ],
       ),
     );

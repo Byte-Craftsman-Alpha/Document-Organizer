@@ -40,6 +40,24 @@ class _DocumentDetailScreenState extends ConsumerState<DocumentDetailScreen> {
     });
   }
 
+  Future<void> openFile(String id) async {
+    setState(() => busy = true);
+    try {
+      await (ref.read(documentRepositoryProvider) as LiveDocumentRepository)
+          .open(id);
+      ref.read(documentsProvider.notifier).refreshRelated();
+    } catch (e) {
+      if (mounted) {
+        notice(
+          context,
+          e is VaultFailure ? e.message : 'Couldn’t open the file.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
   Future<void> replaceFile() async {
     final file = await pickSource(context);
     if (file == null || !mounted) return;
@@ -76,171 +94,275 @@ class _DocumentDetailScreenState extends ConsumerState<DocumentDetailScreen> {
     }
   }
 
+  Future<void> moveToTrash(String id) async {
+    if (await trashDocuments(context, ref, {id}) && mounted) {
+      if (context.canPop()) {
+        context.pop();
+      } else {
+        context.go('/documents');
+      }
+    }
+  }
+
   @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(
-      title: const AppText('Document'),
-      leading: IconButton(
-        icon: const Icon(AppIcons.back),
-        onPressed: () {
-          HapticFeedback.lightImpact();
-          if (context.canPop()) {
-            context.pop();
-          } else {
-            context.go('/documents');
-          }
-        },
-      ),
-    ),
-    body: Padding(
-      padding: const EdgeInsets.symmetric(horizontal: Space.lg),
-      child: AsyncPanel(
-        value: ref.watch(documentProvider(widget.id)),
-        onRetry: () => ref.invalidate(documentsProvider),
-        builder: (d) {
-          if (d == null || d.isDeleted) {
-            return EmptyState(
-              title: 'Document unavailable',
-              message: 'Look in Trash for recently deleted documents.',
-              action: AppButton(
-                label: 'Open Trash',
-                secondary: true,
-                onPressed: () => context.push('/trash'),
-              ),
-            );
-          }
-          return ListView(
-            children: [
-              if (ref.watch(liveModeProvider))
-                LiveFilePreview(document: d)
-              else
-                DocumentThumbnail(document: d, large: true),
-              if (ref.watch(liveModeProvider)) ...[
-                const SizedBox(height: Space.md),
-                AppButton(
-                  label: 'Open / download file',
-                  secondary: true,
-                  icon: AppIcons.openInNew,
-                  onPressed: busy
-                      ? null
-                      : () async {
-                          setState(() => busy = true);
-                          try {
-                            await (ref.read(documentRepositoryProvider)
-                                    as LiveDocumentRepository)
-                                .open(d.id);
-                            ref
-                                .read(documentsProvider.notifier)
-                                .refreshRelated();
-                          } catch (e) {
-                            if (context.mounted) {
-                              notice(
-                                context,
-                                e is VaultFailure
-                                    ? e.message
-                                    : 'Couldn’t open the file.',
-                              );
-                            }
-                          } finally {
-                            if (mounted) setState(() => busy = false);
-                          }
-                        },
+  Widget build(BuildContext context) {
+    final docAsync = ref.watch(documentProvider(widget.id));
+    final doc = docAsync.valueOrNull;
+    final live = ref.watch(liveModeProvider);
+    return Scaffold(
+      appBar: AppBar(
+        title: const AppText('Document'),
+        leading: IconButton(
+          icon: const Icon(AppIcons.back),
+          onPressed: () {
+            HapticFeedback.lightImpact();
+            if (context.canPop()) {
+              context.pop();
+            } else {
+              context.go('/documents');
+            }
+          },
+        ),
+        actions: [
+          if (doc != null && !doc.isDeleted) ...[
+            AppIconButton(
+              label: 'Edit details',
+              icon: AppIcons.edit,
+              onPressed: busy
+                  ? null
+                  : () => context.push('/document/${doc.id}/edit'),
+            ),
+            PopupMenuButton<String>(
+              tooltip: context.tr('More actions'),
+              enabled: !busy,
+              icon: const Icon(Icons.more_vert_rounded),
+              onSelected: (action) {
+                if (action == 'open') {
+                  openFile(doc.id);
+                } else if (action == 'replace') {
+                  replaceFile();
+                } else if (action == 'trash') {
+                  moveToTrash(doc.id);
+                }
+              },
+              itemBuilder: (context) => [
+                if (live)
+                  const PopupMenuItem(
+                    value: 'open',
+                    child: ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      leading: Icon(AppIcons.openInNew),
+                      title: AppText('Open / download'),
+                    ),
+                  ),
+                const PopupMenuItem(
+                  value: 'replace',
+                  child: ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    leading: Icon(AppIcons.refresh),
+                    title: AppText('Replace file'),
+                  ),
+                ),
+                const PopupMenuDivider(),
+                PopupMenuItem(
+                  value: 'trash',
+                  child: ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    leading: Icon(
+                      AppIcons.trash,
+                      color: context.colors.error,
+                    ),
+                    title: AppText(
+                      'Move to Trash',
+                      style: context.dangerLabel,
+                    ),
+                  ),
                 ),
               ],
-              const SizedBox(height: Space.lg),
-              Text(d.title, style: context.type.displaySmall),
-              const SizedBox(height: Space.sm),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: ExpiryPill(document: d),
+            ),
+          ],
+        ],
+      ),
+      body: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: Space.lg),
+        child: AsyncPanel(
+          value: docAsync,
+          onRetry: () => ref.invalidate(documentsProvider),
+          builder: (d) {
+            if (d == null || d.isDeleted) {
+              return EmptyState(
+                title: 'Document unavailable',
+                message: 'Look in Trash for recently deleted documents.',
+                action: AppButton(
+                  label: 'Open Trash',
+                  secondary: true,
+                  onPressed: () => context.push('/trash'),
+                ),
+              );
+            }
+            return ListView(
+              physics: const BouncingScrollPhysics(
+                parent: AlwaysScrollableScrollPhysics(),
               ),
-              const SizedBox(height: Space.lg),
-              AppCard(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (live)
+                  LiveFilePreview(document: d)
+                else
+                  DocumentThumbnail(document: d, large: true),
+                const SizedBox(height: Space.md),
+                Text(d.title, style: context.type.headlineSmall?.copyWith(
+                  fontWeight: FontWeight.w600,
+                )),
+                const SizedBox(height: Space.xs),
+                Row(
                   children: [
-                    const SectionHeader('The details'),
-                    _Metadata('Belongs to', d.belongsTo),
-                    _Metadata(
-                      'File',
-                      '${d.kind.name.toUpperCase()} · ${bytesLabel(d.sizeBytes)}',
-                    ),
-                    _Metadata('Uploaded', dateLabel(d.uploadedAt)),
-                    _Metadata(
-                      'Renewal',
-                      d.renewalRequired ? 'Required' : 'Not required',
-                    ),
-                    if (d.expiry != null)
-                      _Metadata('Expiry date', dateLabel(d.expiry!)),
-                    if (d.tags.isNotEmpty)
-                      Wrap(
-                        spacing: Space.xs,
-                        children: d.tags.map((t) => AppChip(label: t)).toList(),
+                    ExpiryPill(document: d),
+                    const SizedBox(width: Space.sm),
+                    Expanded(
+                      child: Text(
+                        d.belongsTo,
+                        style: context.mutedCaption,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                       ),
+                    ),
                   ],
                 ),
-              ),
-              const SizedBox(height: Space.lg),
-              QuickShareButton(id: d.id, full: true),
-              const SizedBox(height: Space.sm),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  AppButton(
-                    label: 'Edit details',
-                    icon: AppIcons.edit,
-                    secondary: true,
-                    onPressed: () => context.push('/document/${d.id}/edit'),
-                  ),
+                const SizedBox(height: Space.md),
+                // Primary CTA (Share with live progress) + clean secondary icon button for Open.
+                Row(
+                  children: [
+                    Expanded(child: QuickShareButton(id: d.id, full: true)),
+                    if (live) ...[
+                      const SizedBox(width: Space.sm),
+                      AppPress(
+                        child: IconButton.outlined(
+                          tooltip: context.tr('Open / download file'),
+                          style: IconButton.styleFrom(
+                            minimumSize: const Size(
+                              Metrics.touch,
+                              Metrics.touch,
+                            ),
+                            shape: const RoundedRectangleBorder(
+                              borderRadius: Corners.card,
+                            ),
+                            side: BorderSide(
+                              color: context.colors.outlineVariant,
+                            ),
+                          ),
+                          icon: const Icon(AppIcons.openInNew),
+                          onPressed: busy ? null : () => openFile(d.id),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                if (busy) ...[
                   const SizedBox(height: Space.sm),
-                  AppButton(
-                    label: 'Replace file',
-                    secondary: true,
-                    onPressed: busy ? null : replaceFile,
-                  ),
+                  const LinearProgressIndicator(),
                 ],
-              ),
-              if (busy) const SkeletonBox(),
-              const SizedBox(height: Space.lg),
-              AppButton(
-                label: 'Move to Trash',
-                icon: AppIcons.trash,
-                danger: true,
-                onPressed: busy
-                    ? null
-                    : () async {
-                        if (await trashDocuments(context, ref, {d.id}) &&
-                            context.mounted) {
-                          if (context.canPop()) {
-                            context.pop();
-                          } else {
-                            context.go('/documents');
-                          }
-                        }
-                      },
-              ),
-              const SizedBox(height: Space.xl),
-            ],
-          );
-        },
+                const SizedBox(height: Space.lg),
+                AppCard(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const SectionHeader('Details'),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(
+                            child: _Metadata(
+                              'File type',
+                              d.kind.name.toUpperCase(),
+                            ),
+                          ),
+                          const SizedBox(width: Space.md),
+                          Expanded(
+                            child: _Metadata(
+                              'Size',
+                              bytesLabel(d.sizeBytes),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: Space.md),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(
+                            child: _Metadata(
+                              'Uploaded',
+                              dateLabel(d.uploadedAt),
+                            ),
+                          ),
+                          const SizedBox(width: Space.md),
+                          Expanded(
+                            child: _Metadata(
+                              'Renewal',
+                              d.renewalRequired ? 'Required' : 'Not required',
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: Space.md),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(
+                            child: _Metadata('Belongs to', d.belongsTo),
+                          ),
+                          const SizedBox(width: Space.md),
+                          Expanded(
+                            child: _Metadata(
+                              'Renewal date',
+                              d.expiry != null
+                                  ? dateLabel(d.expiry!)
+                                  : '—',
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (d.tags.isNotEmpty) ...[
+                        const SizedBox(height: Space.md),
+                        AppText('Tags', style: context.mutedCaption),
+                        const SizedBox(height: Space.xs),
+                        Wrap(
+                          spacing: Space.xs,
+                          runSpacing: Space.xs,
+                          children: d.tags
+                              .map((t) => AppChip(label: t))
+                              .toList(),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(height: Space.xl),
+              ],
+            );
+          },
+        ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 class _Metadata extends StatelessWidget {
   const _Metadata(this.label, this.value);
   final String label, value;
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.only(bottom: Space.md),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        AppText(label, style: context.mutedCaption),
-        const SizedBox(height: Space.xxs),
-        AppText(value),
-      ],
-    ),
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      AppText(label, style: context.mutedCaption),
+      const SizedBox(height: 2),
+      AppText(
+        value,
+        style: context.type.bodyMedium?.copyWith(fontWeight: FontWeight.w500),
+      ),
+    ],
   );
 }

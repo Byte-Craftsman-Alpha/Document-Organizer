@@ -18,6 +18,10 @@ import 'features/settings/providers/settings_providers.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Keep decoded image memory bounded for 4 GB RAM devices.
+  PaintingBinding.instance.imageCache
+    ..maximumSize = 80
+    ..maximumSizeBytes = 32 * 1024 * 1024;
   GoogleFonts.config.allowRuntimeFetching = false;
   unawaited(pruneOpenedFiles().catchError((Object _) {}));
   final ui = await UiPreferencesController.load();

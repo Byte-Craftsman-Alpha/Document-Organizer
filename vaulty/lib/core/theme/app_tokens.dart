@@ -10,8 +10,10 @@ abstract final class Space {
 }
 
 abstract final class Corners {
-  static const card = BorderRadius.all(Radius.circular(24));
-  static const sheet = BorderRadius.all(Radius.circular(28));
+  static const card = BorderRadius.all(Radius.circular(14));
+  static const input = BorderRadius.all(Radius.circular(14));
+  static const thumb = BorderRadius.all(Radius.circular(10));
+  static const sheet = BorderRadius.all(Radius.circular(22));
   static const pill = BorderRadius.all(Radius.circular(999));
 }
 
@@ -19,14 +21,15 @@ abstract final class Motion {
   static const micro = Duration(milliseconds: 120);
   static const normal = Duration(milliseconds: 220);
   static const page = Duration(milliseconds: 320);
-  static const stagger = Duration(milliseconds: 40);
+  static const stagger = Duration(milliseconds: 36);
   static const hold = Duration(milliseconds: 1400);
   static const enter = Curves.easeOutCubic;
   static const exit = Curves.easeInCubic;
-  static const pressedScale = .97;
+  static const pressedScale = .965;
   static const spring = Curves.easeOutBack;
+  static const magnetic = Curves.elasticOut;
   static const routeScale = .985;
-  static const slide = Offset(0, .045);
+  static const slide = Offset(0, .04);
   static Duration of(BuildContext context, Duration duration) =>
       MediaQuery.disableAnimationsOf(context) ? Duration.zero : duration;
 }
@@ -38,19 +41,19 @@ abstract final class Metrics {
       bannerArt = 96.0,
       onboardingArt = 180.0,
       actionHeight = 72.0,
-      preview = 200.0,
-      thumbnail = 56.0,
+      preview = 210.0,
+      thumbnail = 64.0,
       bar = 8.0,
       content = 840.0,
       table = 620.0,
       filterWidth = 260.0,
-      skeleton = 88.0,
-      gridExtent = 280.0,
+      skeleton = 84.0,
+      gridExtent = 250.0,
       sheetFraction = .92;
   static const gridBreakpoint = 320.0;
   static const thumbnailCache = 192;
   static const previewCache = 1024;
-  static const gridTitleLines = 3, gridOwnerLines = 2;
+  static const gridTitleLines = 2, gridOwnerLines = 1;
 }
 
 abstract final class AppShadows {
