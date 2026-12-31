@@ -28,6 +28,33 @@ fn fnv1a_64_update(mut hash: u64, data: &[u8]) -> u64 {
     hash
 }
 
+/// Computes Vaulty's exact wire-compatible fast 64-bit chunk checksum (matches
+/// Dart `ChunkDiskIO.fastChunkHash` bit-for-bit) in native Rust speed.
+/// Returns the high 32 bits (`h1`) in bits 63..32 and low 32 bits (`h2`) in bits 31..0.
+#[no_mangle]
+pub unsafe extern "C" fn vaulty_fast_chunk_hash(ptr: *const u8, len: usize) -> u64 {
+    let mut h1: u32 = 0x811c9dc5;
+    let mut h2: u32 = 0xcbf29ce4;
+    if ptr.is_null() || len == 0 {
+        return ((h1 as u64) << 32) | (h2 as u64);
+    }
+    let data = slice::from_raw_parts(ptr, len);
+    let mut i: usize = 0;
+    while i + 4 <= len {
+        let w = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+        h1 = (h1 ^ w).wrapping_mul(0x01000193);
+        h2 = (h2 ^ (w >> 16) ^ ((i & 0xFFFF) as u32)).wrapping_mul(0x27d4eb2d);
+        i += 4;
+    }
+    while i < len {
+        let b = data[i] as u32;
+        h1 = (h1 ^ b).wrapping_mul(0x01000193);
+        h2 = (h2 ^ b).wrapping_mul(0x27d4eb2d);
+        i += 1;
+    }
+    ((h1 as u64) << 32) | (h2 as u64)
+}
+
 /// Computes the FNV-1a 64-bit hash for a raw byte buffer.
 #[no_mangle]
 pub unsafe extern "C" fn vaulty_fnv64(ptr: *const u8, len: usize) -> u64 {
@@ -157,6 +184,12 @@ pub unsafe extern "C" fn vaulty_reconstruct_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_chunk_hash_matches_known_empty() {
+        let h = unsafe { vaulty_fast_chunk_hash(std::ptr::null(), 0) };
+        assert_eq!(h, 0x811c_9dc5_cbf2_9ce4);
+    }
 
     #[test]
     fn fnv64_deterministic() {

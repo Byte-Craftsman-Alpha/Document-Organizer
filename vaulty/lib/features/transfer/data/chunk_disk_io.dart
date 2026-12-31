@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:uuid/uuid.dart';
 import '../domain/transfer_models.dart';
+import 'direct_share_ffi.dart';
 
 String _sha256HexSync(Uint8List bytes) => sha256.convert(bytes).toString();
 
@@ -42,7 +43,17 @@ class ChunkDiskIO {
   };
 
   /// Returns true when [fileName] is worth attempting fast level-1 zlib compression.
+  /// Delegates to Rust `direct_share_core` (`ds_select_compression`) when loaded.
   static bool isCompressible(String fileName) {
+    final ffi = DirectShareFfi.instance;
+    if (ffi.isNativeLoaded) {
+      return ffi.selectCompressionMode(
+            fileName: fileName,
+            logicalCores: Platform.numberOfProcessors,
+            estThroughputMbps: 25.0,
+          ) !=
+          0;
+    }
     final dot = fileName.lastIndexOf('.');
     if (dot < 0 || dot == fileName.length - 1) return true;
     return !_preCompressedExts.contains(fileName.substring(dot + 1).toLowerCase());
@@ -62,7 +73,12 @@ class ChunkDiskIO {
       Uint8List.fromList(_fastZlib.decode(data));
 
   static String sha256Hex(Uint8List bytes) => _sha256HexSync(bytes);
-  static String fastChunkHash(Uint8List bytes) => _fastChunkHashSync(bytes);
+
+  /// Wire-compatible fast 64-bit chunk hash — accelerated via native Rust
+  /// `vaulty_rust_chunker` when loaded, with identical pure-Dart fallback.
+  static String fastChunkHash(Uint8List bytes) =>
+      DirectShareFfi.instance.tryFastChunkHashHex(bytes) ??
+      _fastChunkHashSync(bytes);
 
   /// Computes SHA-256 off the UI isolate when chunk size >= 256 KB to keep transfers fluid.
   static Future<String> sha256HexAsync(Uint8List bytes) =>
@@ -84,7 +100,9 @@ class ChunkDiskIO {
       throw FileSystemException('Not a regular file', file.path);
     }
     final size = stat.size;
-    final chunkSize = overrideChunkSize ?? adaptiveChunkSize(size);
+    final chunkSize =
+        overrideChunkSize ??
+        DirectShareFfi.instance.adaptiveChunkSize(fileBytes: size);
     final totalChunks = size == 0 ? 0 : ((size + chunkSize - 1) ~/ chunkSize);
     final name = file.uri.pathSegments.isNotEmpty
         ? file.uri.pathSegments.last
@@ -118,7 +136,9 @@ class ChunkDiskIO {
       throw FileSystemException('Not a regular file', file.path);
     }
     final size = stat.size;
-    final chunkSize = overrideChunkSize ?? adaptiveChunkSize(size);
+    final chunkSize =
+        overrideChunkSize ??
+        DirectShareFfi.instance.adaptiveChunkSize(fileBytes: size);
     final totalChunks = size == 0 ? 0 : ((size + chunkSize - 1) ~/ chunkSize);
     final chunkHashes = <String>[];
     final computeFullSha = !fastHash && size <= 64 * 1024 * 1024;

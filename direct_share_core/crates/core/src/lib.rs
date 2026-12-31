@@ -22,6 +22,22 @@ pub use schema::{
 };
 pub use state::TransferState;
 
+/// C-FFI: returns recommended compression mode (`0 = None`, `1 = Lz4`, `2 = Zstd`).
+#[no_mangle]
+pub unsafe extern "C" fn ds_select_compression(
+    name_ptr: *const u8,
+    name_len: usize,
+    logical_cores: u32,
+    est_throughput_mbps: f64,
+) -> u8 {
+    if name_ptr.is_null() || name_len == 0 {
+        return compression::CompressionMode::None as u8;
+    }
+    let slice = std::slice::from_raw_parts(name_ptr, name_len);
+    let name = std::str::from_utf8(slice).unwrap_or("");
+    compression::select_compression(name, logical_cores as usize, est_throughput_mbps) as u8
+}
+
 /// C-FFI: returns the DS1 protocol version implemented by this core library.
 #[no_mangle]
 pub extern "C" fn ds_protocol_version() -> u8 {

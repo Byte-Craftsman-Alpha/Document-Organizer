@@ -57,15 +57,25 @@ jobs:
           path: out/android/*
 
   linux:
-    name: Build Linux (Standalone GUI AppImage + CLI Receiver)
+    name: Build Linux (Full Vaulty Flutter GUI + Rust FFI + AppImage)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
           flutter-version: '3.44.1'
           cache: true
+      - name: Build Rust Background Libraries (.so)
+        run: |
+          cargo test --manifest-path direct_share_core/Cargo.toml
+          cargo build --release --manifest-path direct_share_core/Cargo.toml -p direct_share_core
+          cargo test --manifest-path vaulty/rust_chunker/Cargo.toml
+          cargo build --release --manifest-path vaulty/rust_chunker/Cargo.toml
+          mkdir -p vaulty/native/linux
+          cp direct_share_core/target/release/libdirect_share_core.so vaulty/native/linux/
+          cp vaulty/rust_chunker/target/release/libvaulty_rust_chunker.so vaulty/native/linux/
       - name: Install Linux Desktop Build Dependencies
         run: |
           sudo apt-get update
@@ -77,11 +87,15 @@ jobs:
           flutter create --platforms=linux .
           rm -f test/widget_test.dart
           flutter pub get
-      - name: Build Standalone Linux GUI App
+      - name: Test Full App & Rust FFI Parity
+        working-directory: vaulty
+        run: flutter test test/transfer/
+      - name: Build Standalone Linux GUI App (Full VaultyApp)
         working-directory: vaulty
         run: |
           sed -i -E 's/operator ""[[:space:]]+(_json)/operator""\1/g' linux/flutter/ephemeral/.plugin_symlinks/flutter_secure_storage_linux/linux/include/json.hpp
           flutter build linux --release -t lib/main_desktop.dart
+          cp native/linux/*.so build/linux/x64/release/bundle/lib/
       - name: Package Single-File AppImage
         run: |
           mkdir -p out/linux AppDir/usr/bin AppDir/usr/share/icons/hicolor/256x256/apps
@@ -120,15 +134,26 @@ jobs:
           path: out/linux/*
 
   windows:
-    name: Build Windows (Standalone GUI Setup EXE + CLI Receiver)
+    name: Build Windows (Full Vaulty Flutter GUI + Rust FFI + Setup EXE)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
           flutter-version: '3.44.1'
           cache: true
+      - name: Build Rust Background Libraries (.dll)
+        shell: bash
+        run: |
+          cargo test --manifest-path direct_share_core/Cargo.toml
+          cargo build --release --manifest-path direct_share_core/Cargo.toml -p direct_share_core
+          cargo test --manifest-path vaulty/rust_chunker/Cargo.toml
+          cargo build --release --manifest-path vaulty/rust_chunker/Cargo.toml
+          mkdir -p vaulty/native/windows
+          cp direct_share_core/target/release/direct_share_core.dll vaulty/native/windows/
+          cp vaulty/rust_chunker/target/release/vaulty_rust_chunker.dll vaulty/native/windows/
       - name: Enable Windows Desktop & Install Dependencies
         working-directory: vaulty
         shell: bash
@@ -136,12 +161,13 @@ jobs:
           flutter config --enable-windows-desktop
           cp -r desktop_templates/windows ./windows
           flutter pub get
-      - name: Build Standalone Windows GUI App
+      - name: Build Standalone Windows GUI App (Full VaultyApp)
         working-directory: vaulty
         shell: bash
         run: |
           sed -i '1a add_compile_definitions(_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)' windows/CMakeLists.txt
           flutter build windows --release -t lib/main_desktop.dart
+          cp native/windows/*.dll build/windows/x64/runner/Release/
       - name: Package Single-File Windows Installer EXE (Inno Setup)
         shell: bash
         run: |
