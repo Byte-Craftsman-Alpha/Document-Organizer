@@ -47,6 +47,9 @@ class ChunkDiskIO {
   static Future<TransferManifest> buildStreamingManifest(
     File file, {
     int? overrideChunkSize,
+    String? senderName,
+    double? estimatedMaxMbps,
+    List<String> mediums = const [],
   }) async {
     final stat = await file.stat();
     if (stat.type != FileSystemEntityType.file) {
@@ -68,6 +71,9 @@ class ChunkDiskIO {
       chunkHashes: const [],
       createdAtMs: DateTime.now().millisecondsSinceEpoch,
       sourceModifiedMs: stat.modified.millisecondsSinceEpoch,
+      senderName: senderName,
+      estimatedMaxMbps: estimatedMaxMbps,
+      mediums: mediums,
     );
   }
 

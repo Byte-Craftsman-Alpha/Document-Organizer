@@ -21,12 +21,11 @@ Future<void> main(List<String> args) async {
   );
   final caps = await CapabilityDetector.detect();
   final discovery = LanDiscovery();
-  await discovery.start(
+  await discovery.startReceivingBeacon(
     localId: 'desktop-${Platform.localHostname}',
     localName: '${Platform.localHostname} (Desktop)',
     transferPort: server.port,
     mediums: const {TransferMedium.wifi, TransferMedium.usb},
-    isReceiving: true,
     maxEstimatedMbps: caps.estimatedMaxMbps,
     hasUsb3: caps.hasUsb3,
     cpuCores: caps.cpuCores,
@@ -39,35 +38,49 @@ Future<void> main(List<String> args) async {
   stdout.writeln('Saving received files to: ${outDir.path}');
   stdout.writeln('Press Ctrl+C to stop.\n');
 
-  final links = <TransferLink>[];
+  MultiPathEngine? activeEngine;
   var nextId = 1;
   await for (final socket in server) {
     final medium = socket.address.address == '127.0.0.1'
         ? TransferMedium.usb
         : TransferMedium.wifi;
-    links.add(
-      TcpTransferLink(id: nextId++, medium: medium, socket: socket),
+    final link = TcpTransferLink(
+      id: nextId++,
+      medium: medium,
+      socket: socket,
     );
     stdout.writeln(
-      'Connected link #${nextId - 1} (${medium.label}) from ${socket.remoteAddress.address}',
+      'Connected link #${link.id} (${medium.label}) from ${socket.remoteAddress.address}',
     );
-    if (links.length == 1) {
-      MultiPathEngine(
-        onSnapshot: (s) {
-          final pct = (s.progress * 100).toStringAsFixed(1);
-          final mbps = (s.aggregateSpeedBps / (1024 * 1024)).toStringAsFixed(1);
-          stdout.write(
-            '\r[${s.state.name}] ${s.fileName ?? '...'} $pct% (${s.completedChunks}/${s.totalChunks} chunks, $mbps MB/s)   ',
-          );
-          if (s.state == TransferState.completed ||
-              s.state == TransferState.failed) {
-            stdout.writeln(
-              '\nDone: ${s.state.name} ${s.outputPath ?? s.error ?? ''}',
-            );
-            links.clear();
-          }
-        },
-      ).receiveFile(outputDir: outDir, links: links);
+    if (activeEngine != null) {
+      // Attach sockets #2..N dynamically to the active receive session!
+      activeEngine!.attachReceiverLink(link);
+      continue;
     }
+
+    final engine = MultiPathEngine(
+      onSnapshot: (s) {
+        final pct = (s.progress * 100).toStringAsFixed(1);
+        final mbps = (s.aggregateSpeedBps / (1024 * 1024)).toStringAsFixed(1);
+        stdout.write(
+          '\r[${s.state.name}] ${s.fileName ?? '...'} $pct% (${s.completedChunks}/${s.totalChunks} chunks, $mbps MB/s)   ',
+        );
+        if (s.state == TransferState.completed ||
+            s.state == TransferState.failed ||
+            s.state == TransferState.declined) {
+          stdout.writeln(
+            '\nDone: ${s.state.name} ${s.outputPath ?? s.error ?? ''}',
+          );
+        }
+      },
+    );
+    activeEngine = engine;
+    engine
+        .receiveFile(outputDir: outDir, links: [link])
+        .whenComplete(() {
+          if (identical(activeEngine, engine)) {
+            activeEngine = null;
+          }
+        });
   }
 }

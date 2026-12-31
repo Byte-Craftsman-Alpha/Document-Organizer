@@ -9,8 +9,15 @@ import '../domain/transfer_models.dart';
 import 'dynamic_scheduler.dart';
 import 'transfer_transport.dart';
 
-/// Orchestrates encrypted, crash-resumable, multi-path file transfers
+/// Orchestrates encrypted/fast, crash-resumable, multi-path file transfers
 /// across any set of active [TransferLink]s (Wi-Fi, USB, Internet, Bluetooth).
+///
+/// Supports:
+/// - Dynamic attachment of parallel sockets on receiver via [attachReceiverLink]
+///   (fixes multi-socket real Wi-Fi LAN transfers where sockets 2..N connect after socket 1!)
+/// - Optional interactive receiver approval handshake (`approve` / `decline`)
+/// - Clear sequential state transitions:
+///   `preparing` -> `waitingApproval` -> `transferring` -> `reconstructing` -> `verifying` -> `completed`
 class MultiPathEngine {
   MultiPathEngine({this.onSnapshot});
 
@@ -21,11 +28,18 @@ class MultiPathEngine {
   Timer? _schedulerTimer;
   Timer? _pingTimer;
   bool _cancelled = false;
+  void Function(TransferLink link)? _receiverAttacher;
 
   int _nextCounter(int linkId) {
     final next = (_frameCounters[linkId] ?? 0) + 1;
     _frameCounters[linkId] = next;
     return next;
+  }
+
+  /// Dynamically attaches a newly accepted socket (#2, #3, #4, USB, etc.) to
+  /// an active [receiveFile] session so all parallel streams are processed!
+  void attachReceiverLink(TransferLink link) {
+    _receiverAttacher?.call(link);
   }
 
   void cancel() {
@@ -41,7 +55,7 @@ class MultiPathEngine {
   }
 
   /// Sends [file] across all supplied [links] using dynamic chunk scheduling,
-  /// straggler racing (hedging), SHA-256 verification, and AES-256-GCM framing.
+  /// straggler racing (hedging), optional approval handshake, and stream hashing.
   Future<TransferSnapshot> sendFile({
     required File file,
     required List<TransferLink> links,
@@ -49,23 +63,41 @@ class MultiPathEngine {
     int maxInFlightBytes = 8 * 1024 * 1024,
     bool fastHash = true,
     bool streamHash = true,
+    bool waitForApproval = false,
+    String? senderName,
+    double? estimatedMaxMbps,
     int? overrideChunkSize,
   }) async {
     if (links.isEmpty) {
       throw StateError('At least one active transfer link is required.');
     }
     _cancelled = false;
+
+    onSnapshot?.call(
+      TransferSnapshot(
+        state: TransferState.preparing,
+        fileName: file.uri.pathSegments.isNotEmpty
+            ? file.uri.pathSegments.last
+            : file.path.split(Platform.pathSeparator).last,
+      ),
+    );
+
+    final mediums = links.map((l) => l.medium.label).toSet().toList();
     final useStreamHash = streamHash && fastHash;
     final manifest = useStreamHash
         ? await ChunkDiskIO.buildStreamingManifest(
             file,
             overrideChunkSize: overrideChunkSize,
+            senderName: senderName,
+            estimatedMaxMbps: estimatedMaxMbps,
+            mediums: mediums,
           )
         : await ChunkDiskIO.buildManifest(
             file,
             overrideChunkSize: overrideChunkSize,
             fastHash: fastHash,
           );
+
     final scheduler = DynamicScheduler(
       totalChunks: manifest.totalChunks,
       chunkLength: manifest.lengthOfChunk,
@@ -81,7 +113,12 @@ class MultiPathEngine {
       ioTailByLink[linkId] = next.then((_) {}, onError: (Object _) {});
       return next;
     }
+
+    final approvalCompleter = Completer<bool>();
+    if (!waitForApproval) approvalCompleter.complete(true);
     final completer = Completer<void>();
+    var approved = !waitForApproval;
+    var declined = false;
 
     void emit(TransferState state, {String? error}) {
       onSnapshot?.call(
@@ -129,7 +166,7 @@ class MultiPathEngine {
     }
 
     Future<void> pump() async {
-      if (_cancelled || completer.isCompleted) return;
+      if (_cancelled || !approved || declined || completer.isCompleted) return;
       final dispatches = scheduler.pollDispatches();
       for (final d in dispatches) {
         final link = _links[d.linkId];
@@ -189,7 +226,19 @@ class MultiPathEngine {
                       nonce: frame.nonce,
                       frameTypeCode: frame.type.code,
                     );
-              if (frame.type == FrameType.ack) {
+              if (frame.type == FrameType.approve) {
+                approved = true;
+                if (!approvalCompleter.isCompleted) {
+                  approvalCompleter.complete(true);
+                }
+                await pump();
+              } else if (frame.type == FrameType.decline) {
+                declined = true;
+                if (!approvalCompleter.isCompleted) {
+                  approvalCompleter.complete(false);
+                }
+                if (!completer.isCompleted) completer.complete();
+              } else if (frame.type == FrameType.ack) {
                 final (index, status) = ChunkCodec.decodeAck(plain);
                 if (status == 0) {
                   scheduler.markAcked(index, link.id);
@@ -227,9 +276,30 @@ class MultiPathEngine {
         utf8.encode(jsonEncode(manifest.toJson())),
       );
       await sendEncrypted(links.first, FrameType.manifest, manifestBytes);
+
+      if (waitForApproval) {
+        emit(TransferState.waitingApproval);
+        final ok = await approvalCompleter.future.timeout(
+          const Duration(seconds: 60),
+          onTimeout: () => false,
+        );
+        if (!ok) {
+          final snap = TransferSnapshot(
+            state: declined ? TransferState.declined : TransferState.failed,
+            fileName: manifest.fileName,
+            totalBytes: manifest.sizeBytes,
+            totalChunks: manifest.totalChunks,
+            error: declined
+                ? 'Receiver declined the file transfer.'
+                : 'Receiver did not respond in time.',
+          );
+          onSnapshot?.call(snap);
+          return snap;
+        }
+      }
+
       emit(TransferState.transferring);
 
-      // Periodic scheduler tick for straggler hedging & stall recovery.
       _schedulerTimer = Timer.periodic(
         const Duration(milliseconds: 200),
         (_) => pump(),
@@ -292,12 +362,13 @@ class MultiPathEngine {
     }
   }
 
-  /// Receives a file across all supplied [links], verifying SHA-256 per chunk
-  /// and whole-file SHA-256 on completion, with disk-backed bitmask resume.
+  /// Receives a file across all supplied (and dynamically attached) [links].
+  /// If [onApprovalRequest] is provided, prompts the user before accepting chunks.
   Future<TransferSnapshot> receiveFile({
     required Directory outputDir,
     required List<TransferLink> links,
     TransferCrypto? crypto,
+    Future<bool> Function(TransferManifest manifest)? onApprovalRequest,
   }) async {
     if (links.isEmpty) {
       throw StateError('At least one active transfer link is required.');
@@ -312,11 +383,24 @@ class MultiPathEngine {
     File? checkpointFile;
     final manifestReady = Completer<void>();
     final doneCompleter = Completer<void>();
+    var declined = false;
+    var receivedBytes = 0;
+    final speedSw = Stopwatch()..start();
+    var peakBps = 0.0;
+
     Future<void> ioTail = Future.value();
     Future<T> serialIo<T>(Future<T> Function() op) {
       final next = ioTail.then((_) => op());
       ioTail = next.then((_) {}, onError: (Object _) {});
       return next;
+    }
+
+    double currentBps() {
+      final sec = speedSw.elapsedMilliseconds / 1000.0;
+      if (sec <= 0.01) return 0;
+      final bps = receivedBytes / sec;
+      if (bps > peakBps) peakBps = bps;
+      return bps;
     }
 
     void emit(TransferState state, {String? error}) {
@@ -332,7 +416,8 @@ class MultiPathEngine {
               : (b.completedCount * m.chunkSize).clamp(0, m.sizeBytes),
           completedChunks: b?.completedCount ?? 0,
           totalChunks: m?.totalChunks ?? 0,
-          links: links
+          aggregateSpeedBps: currentBps(),
+          links: _links.values
               .map((l) => LinkMetrics(linkId: l.id, medium: l.medium))
               .toList(),
           pairingPin: crypto?.pairingPin,
@@ -364,132 +449,171 @@ class MultiPathEngine {
       );
     }
 
-    try {
-      for (final link in links) {
-        _links[link.id] = link;
-        _subs[link.id] = link.frames.listen((frame) async {
-          try {
-            final plain = crypto == null
-                ? frame.payload
-                : await crypto.open(
-                    ciphertextWithTag: frame.payload,
-                    nonce: frame.nonce,
-                    frameTypeCode: frame.type.code,
-                  );
-            if (frame.type == FrameType.manifest) {
-              if (!manifestReady.isCompleted) {
-                manifest = TransferManifest.fromJson(
-                  jsonDecode(utf8.decode(plain)) as Map<String, dynamic>,
+    void subscribeLink(TransferLink link) {
+      if (_links.containsKey(link.id)) return;
+      _links[link.id] = link;
+      _subs[link.id] = link.frames.listen((frame) async {
+        try {
+          final plain = crypto == null
+              ? frame.payload
+              : await crypto.open(
+                  ciphertextWithTag: frame.payload,
+                  nonce: frame.nonce,
+                  frameTypeCode: frame.type.code,
                 );
-                outputFile = File(
-                  '${outputDir.path}${Platform.pathSeparator}${manifest!.fileName}',
-                );
-                checkpointFile = File('${outputFile!.path}.vaulty-xfer');
-                final restored = await ChunkDiskIO.loadCheckpoint(
-                  checkpointFile!,
-                );
-                if (restored != null &&
-                    restored.$1.wholeFileSha256 == manifest!.wholeFileSha256) {
-                  bitmask = restored.$2;
-                } else {
-                  bitmask = ChunkBitmask(manifest!.totalChunks);
-                }
-                raf = await outputFile!.open(mode: FileMode.writeOnlyAppend);
-                await raf!.truncate(manifest!.sizeBytes);
-                manifestReady.complete();
-                if (manifest!.totalChunks == 0) {
-                  emit(TransferState.completed);
+          if (frame.type == FrameType.manifest) {
+            if (!manifestReady.isCompleted) {
+              final incoming = TransferManifest.fromJson(
+                jsonDecode(utf8.decode(plain)) as Map<String, dynamic>,
+              );
+              manifest = incoming;
+
+              if (onApprovalRequest != null) {
+                emit(TransferState.waitingApproval);
+                final accepted = await onApprovalRequest(incoming);
+                if (!accepted) {
+                  declined = true;
+                  await sendEncrypted(link, FrameType.decline, Uint8List(0));
+                  manifestReady.complete();
                   if (!doneCompleter.isCompleted) doneCompleter.complete();
-                } else {
-                  emit(TransferState.transferring);
+                  return;
                 }
+                await sendEncrypted(link, FrameType.approve, Uint8List(0));
               }
-            } else if (frame.type == FrameType.chunk) {
-              await manifestReady.future;
-              if (manifest == null || bitmask == null || raf == null) return;
-              final isStreamHash = manifest!.wholeFileSha256 == 'stream:fast';
-              final int index;
-              final int offset;
-              final String expectedHash;
-              final Uint8List data;
-              if (isStreamHash) {
-                final decoded = ChunkCodec.decodeChunkWithHash(plain);
-                index = decoded.$1;
-                offset = decoded.$2;
-                expectedHash = decoded.$3;
-                data = decoded.$4;
+
+              outputFile = File(
+                '${outputDir.path}${Platform.pathSeparator}${incoming.fileName}',
+              );
+              checkpointFile = File('${outputFile!.path}.vaulty-xfer');
+              final restored = await ChunkDiskIO.loadCheckpoint(
+                checkpointFile!,
+              );
+              if (restored != null &&
+                  restored.$1.wholeFileSha256 == incoming.wholeFileSha256) {
+                bitmask = restored.$2;
               } else {
-                final decoded = ChunkCodec.decodeChunk(plain);
-                index = decoded.$1;
-                offset = decoded.$2;
-                data = decoded.$3;
-                expectedHash = (index >= 0 && index < manifest!.chunkHashes.length)
-                    ? manifest!.chunkHashes[index]
-                    : '';
+                bitmask = ChunkBitmask(incoming.totalChunks);
               }
-              if (index < 0 || index >= manifest!.totalChunks) {
-                await sendEncrypted(
-                  link,
-                  FrameType.nack,
-                  ChunkCodec.encodeAck(index, status: 1),
-                );
-                return;
+              raf = await outputFile!.open(mode: FileMode.writeOnlyAppend);
+              await raf!.truncate(incoming.sizeBytes);
+              speedSw.reset();
+              speedSw.start();
+              manifestReady.complete();
+              if (incoming.totalChunks == 0) {
+                emit(TransferState.completed);
+                if (!doneCompleter.isCompleted) doneCompleter.complete();
+              } else {
+                emit(TransferState.transferring);
               }
-              // Duplicate from hedging race: acknowledge idempotently without rewriting.
-              if (bitmask!.get(index)) {
-                await sendEncrypted(
-                  link,
-                  FrameType.ack,
-                  ChunkCodec.encodeAck(index, status: 0),
-                );
-                return;
-              }
-              final actualHash = (isStreamHash || expectedHash.length == 16)
-                  ? ChunkDiskIO.fastChunkHash(data)
-                  : await ChunkDiskIO.sha256HexAsync(data);
-              if (actualHash != expectedHash) {
-                await sendEncrypted(
-                  link,
-                  FrameType.nack,
-                  ChunkCodec.encodeAck(index, status: 1),
-                );
-                return;
-              }
-              await serialIo(() => ChunkDiskIO.writeChunk(raf!, offset, data));
-              bitmask!.set(index);
-              if (bitmask!.completedCount % 16 == 0 || bitmask!.isComplete) {
-                await serialIo(
-                  () => ChunkDiskIO.saveCheckpoint(
-                    checkpointFile!,
-                    manifest!,
-                    bitmask!,
-                  ),
-                );
-              }
+            }
+          } else if (frame.type == FrameType.chunk) {
+            await manifestReady.future;
+            if (declined || manifest == null || bitmask == null || raf == null) {
+              return;
+            }
+            final isStreamHash = manifest!.wholeFileSha256 == 'stream:fast';
+            final int index;
+            final int offset;
+            final String expectedHash;
+            final Uint8List data;
+            if (isStreamHash) {
+              final decoded = ChunkCodec.decodeChunkWithHash(plain);
+              index = decoded.$1;
+              offset = decoded.$2;
+              expectedHash = decoded.$3;
+              data = decoded.$4;
+            } else {
+              final decoded = ChunkCodec.decodeChunk(plain);
+              index = decoded.$1;
+              offset = decoded.$2;
+              data = decoded.$3;
+              expectedHash =
+                  (index >= 0 && index < manifest!.chunkHashes.length)
+                      ? manifest!.chunkHashes[index]
+                      : '';
+            }
+            if (index < 0 || index >= manifest!.totalChunks) {
+              await sendEncrypted(
+                link,
+                FrameType.nack,
+                ChunkCodec.encodeAck(index, status: 1),
+              );
+              return;
+            }
+            if (bitmask!.get(index)) {
               await sendEncrypted(
                 link,
                 FrameType.ack,
                 ChunkCodec.encodeAck(index, status: 0),
               );
-              emit(TransferState.transferring);
-              if (bitmask!.isComplete && !doneCompleter.isCompleted) {
-                doneCompleter.complete();
-              }
-            } else if (frame.type == FrameType.ping) {
-              await sendEncrypted(link, FrameType.pong, plain);
-            } else if (frame.type == FrameType.done &&
-                bitmask != null &&
-                bitmask!.isComplete &&
-                !doneCompleter.isCompleted) {
+              return;
+            }
+            final actualHash = (isStreamHash || expectedHash.length == 16)
+                ? ChunkDiskIO.fastChunkHash(data)
+                : await ChunkDiskIO.sha256HexAsync(data);
+            if (actualHash != expectedHash) {
+              await sendEncrypted(
+                link,
+                FrameType.nack,
+                ChunkCodec.encodeAck(index, status: 1),
+              );
+              return;
+            }
+            await serialIo(() => ChunkDiskIO.writeChunk(raf!, offset, data));
+            bitmask!.set(index);
+            receivedBytes += data.length;
+            if (bitmask!.completedCount % 16 == 0 || bitmask!.isComplete) {
+              await serialIo(
+                () => ChunkDiskIO.saveCheckpoint(
+                  checkpointFile!,
+                  manifest!,
+                  bitmask!,
+                ),
+              );
+            }
+            await sendEncrypted(
+              link,
+              FrameType.ack,
+              ChunkCodec.encodeAck(index, status: 0),
+            );
+            emit(TransferState.transferring);
+            if (bitmask!.isComplete && !doneCompleter.isCompleted) {
               doneCompleter.complete();
             }
-          } catch (_) {
-            // Keep link listening unless all links close.
+          } else if (frame.type == FrameType.ping) {
+            await sendEncrypted(link, FrameType.pong, plain);
+          } else if (frame.type == FrameType.done &&
+              bitmask != null &&
+              bitmask!.isComplete &&
+              !doneCompleter.isCompleted) {
+            doneCompleter.complete();
           }
-        });
+        } catch (_) {
+          // Keep link listening unless all links close.
+        }
+      });
+    }
+
+    _receiverAttacher = subscribeLink;
+    try {
+      for (final link in links) {
+        subscribeLink(link);
       }
 
       await doneCompleter.future;
+      if (declined) {
+        final snap = TransferSnapshot(
+          state: TransferState.declined,
+          fileName: manifest?.fileName,
+          totalBytes: manifest?.sizeBytes ?? 0,
+          totalChunks: manifest?.totalChunks ?? 0,
+          error: 'Transfer declined.',
+        );
+        onSnapshot?.call(snap);
+        return snap;
+      }
+
+      emit(TransferState.reconstructing);
       await raf?.flush();
       await raf?.close();
       raf = null;
@@ -518,13 +642,15 @@ class MultiPathEngine {
         transferredBytes: manifest!.sizeBytes,
         completedChunks: bitmask!.completedCount,
         totalChunks: manifest!.totalChunks,
+        aggregateSpeedBps: peakBps,
         pairingPin: crypto?.pairingPin,
         outputPath: outputFile!.path,
-        error: valid ? null : 'Whole-file SHA-256 verification failed.',
+        error: valid ? null : 'File integrity verification failed.',
       );
       onSnapshot?.call(result);
       return result;
     } finally {
+      _receiverAttacher = null;
       _cleanupTimers();
       for (final sub in _subs.values) {
         await sub.cancel();

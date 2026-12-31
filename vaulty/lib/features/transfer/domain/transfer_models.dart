@@ -12,19 +12,22 @@ enum TransferMedium {
   final String label;
 }
 
+enum LinkState { connecting, active, degraded, closed }
+
 enum TransferState {
   idle,
-  discovering,
-  pairing,
+  scanning,
+  preparing,
+  waitingApproval,
   transferring,
+  reconstructing,
   paused,
   verifying,
   completed,
+  declined,
   failed,
   cancelled,
 }
-
-enum LinkState { connecting, active, degraded, closed }
 
 /// Frame types carried inside the binary "VT" protocol envelope.
 enum FrameType {
@@ -38,7 +41,9 @@ enum FrameType {
   ping(0x08),
   pong(0x09),
   cancel(0x0A),
-  done(0x0B);
+  done(0x0B),
+  approve(0x0C),
+  decline(0x0D);
 
   const FrameType(this.code);
   final int code;
@@ -130,6 +135,9 @@ class TransferManifest {
     required this.chunkHashes,
     required this.createdAtMs,
     this.sourceModifiedMs,
+    this.senderName,
+    this.estimatedMaxMbps,
+    this.mediums = const [],
   });
 
   final String transferId;
@@ -141,6 +149,9 @@ class TransferManifest {
   final List<String> chunkHashes;
   final int createdAtMs;
   final int? sourceModifiedMs;
+  final String? senderName;
+  final double? estimatedMaxMbps;
+  final List<String> mediums;
 
   int lengthOfChunk(int index) {
     final start = index * chunkSize;
@@ -159,6 +170,9 @@ class TransferManifest {
     'chunkHashes': chunkHashes,
     'createdAtMs': createdAtMs,
     'sourceModifiedMs': sourceModifiedMs,
+    'senderName': senderName,
+    'estimatedMaxMbps': estimatedMaxMbps,
+    'mediums': mediums,
   };
 
   factory TransferManifest.fromJson(Map<String, dynamic> json) =>
@@ -172,6 +186,10 @@ class TransferManifest {
         chunkHashes: (json['chunkHashes'] as List<dynamic>).cast<String>(),
         createdAtMs: json['createdAtMs'] as int,
         sourceModifiedMs: json['sourceModifiedMs'] as int?,
+        senderName: json['senderName'] as String?,
+        estimatedMaxMbps: (json['estimatedMaxMbps'] as num?)?.toDouble(),
+        mediums: ((json['mediums'] as List<dynamic>?) ?? const [])
+            .cast<String>(),
       );
 }
 

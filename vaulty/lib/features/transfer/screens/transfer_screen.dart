@@ -25,39 +25,163 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
   MultiPathEngine? _activeEngine;
   ServerSocket? _receiverServer;
   bool receiving = false;
+  bool scanning = false;
   double peakSpeedBps = 0;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _startDiscovery());
+    WidgetsBinding.instance.addPostFrameCallback((_) => _scanDevices());
   }
 
   @override
   void dispose() {
     _activeEngine?.cancel();
     _receiverServer?.close();
+    ref.read(lanDiscoveryProvider).stop();
     hostCtrl.dispose();
     portCtrl.dispose();
     super.dispose();
   }
 
-  void _startDiscovery() async {
+  String _localDeviceName() {
+    final host = Platform.localHostname.trim();
+    if (host.isNotEmpty) return host;
+    return '${Platform.operatingSystem.toUpperCase()} Device';
+  }
+
+  String _formatEta(double remainingBytes, double speedBps) {
+    if (speedBps <= 0 || remainingBytes <= 0) return '—';
+    final seconds = (remainingBytes / speedBps).ceil();
+    if (seconds < 60) return '${seconds}s';
+    final mins = seconds ~/ 60;
+    final rem = seconds % 60;
+    if (mins < 60) return '${mins}m ${rem}s';
+    final hrs = mins ~/ 60;
+    return '${hrs}h ${mins % 60}m';
+  }
+
+  String _stateLabel(TransferState state) => switch (state) {
+    TransferState.idle => 'Idle',
+    TransferState.scanning => 'Scanning…',
+    TransferState.preparing => 'Chunking file…',
+    TransferState.waitingApproval => 'Waiting for receiver approval…',
+    TransferState.transferring => 'Transferring chunks…',
+    TransferState.reconstructing => 'Reconstructing file…',
+    TransferState.verifying => 'Verifying checksum…',
+    TransferState.paused => 'Paused',
+    TransferState.completed => 'Completed',
+    TransferState.declined => 'Declined by receiver',
+    TransferState.failed => 'Failed',
+    TransferState.cancelled => 'Cancelled',
+  };
+
+  StatusTone _stateTone(TransferState state) => switch (state) {
+    TransferState.completed => StatusTone.healthy,
+    TransferState.failed || TransferState.declined => StatusTone.danger,
+    _ => StatusTone.neutral,
+  };
+
+  Directory _resolveOutputDir() {
+    final envHome =
+        Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'];
+    if (envHome != null && envHome.isNotEmpty) {
+      return Directory(
+        '$envHome${Platform.pathSeparator}Downloads${Platform.pathSeparator}VaultyReceived',
+      );
+    }
+    return Directory(
+      '${Directory.systemTemp.path}${Platform.pathSeparator}vaulty-received',
+    );
+  }
+
+  /// On-demand 4-second LAN scan. Never polls continuously in background.
+  Future<void> _scanDevices() async {
+    if (scanning) return;
+    setState(() => scanning = true);
     final config = ref.read(transferConfigProvider);
     final caps = await ref.read(localCapabilitiesProvider.future);
     if (!mounted) return;
-    ref.read(lanDiscoveryProvider).start(
+    await ref.read(lanDiscoveryProvider).scanOnce(
       localId: ref.read(transferDeviceIdProvider),
-      localName: Platform.localHostname.isNotEmpty
-          ? Platform.localHostname
-          : 'Vaulty Device',
+      localName: _localDeviceName(),
       transferPort: LanDiscovery.defaultTransferPort,
       mediums: config.enabledMediums,
       isReceiving: receiving,
       maxEstimatedMbps: caps.estimatedMaxMbps,
       hasUsb3: caps.hasUsb3,
       cpuCores: caps.cpuCores,
+      duration: const Duration(seconds: 4),
     );
+    if (mounted) {
+      setState(() => scanning = false);
+    }
+  }
+
+  Future<bool> _confirmIncomingFile(TransferManifest manifest) async {
+    if (!mounted) return true;
+    final caps = ref.read(localCapabilitiesProvider).valueOrNull;
+    final senderMbps = manifest.estimatedMaxMbps;
+    final localMbps = caps?.estimatedMaxMbps;
+    double? effectiveMbps;
+    if (senderMbps != null && localMbps != null) {
+      effectiveMbps = senderMbps < localMbps ? senderMbps : localMbps;
+    } else {
+      effectiveMbps = senderMbps ?? localMbps;
+    }
+    final etaText = effectiveMbps != null && effectiveMbps > 0
+        ? _formatEta(
+            manifest.sizeBytes.toDouble(),
+            effectiveMbps * 1024 * 1024,
+          )
+        : 'Calculating…';
+    final pathsText = manifest.mediums.isNotEmpty
+        ? manifest.mediums.join(' + ')
+        : 'Wi-Fi LAN';
+
+    final decision = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(AppIcons.download, size: 22),
+            SizedBox(width: Space.xs),
+            Expanded(child: Text('Incoming file')),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _ApprovalRow(
+              label: 'From',
+              value: manifest.senderName ?? 'Nearby Vaulty device',
+            ),
+            const SizedBox(height: Space.xs),
+            _ApprovalRow(label: 'File', value: manifest.fileName),
+            const SizedBox(height: Space.xs),
+            _ApprovalRow(label: 'Size', value: bytesLabel(manifest.sizeBytes)),
+            const SizedBox(height: Space.xs),
+            _ApprovalRow(label: 'Paths', value: pathsText),
+            const SizedBox(height: Space.xs),
+            _ApprovalRow(label: 'Est. time', value: etaText),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Decline'),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            icon: const Icon(AppIcons.check, size: 18),
+            label: const Text('Accept'),
+          ),
+        ],
+      ),
+    );
+    return decision ?? false;
   }
 
   Future<void> _sendFileTo(String host, int port) async {
@@ -65,6 +189,13 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     if (picked == null || picked.files.single.path == null) return;
     final file = File(picked.files.single.path!);
     final config = ref.read(transferConfigProvider);
+    final caps = ref.read(localCapabilitiesProvider).valueOrNull;
+
+    peakSpeedBps = 0;
+    ref.read(transferSnapshotProvider.notifier).state = TransferSnapshot(
+      state: TransferState.preparing,
+      fileName: picked.files.single.name,
+    );
 
     final links = <TransferLink>[];
     var nextId = 1;
@@ -97,6 +228,11 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
         } catch (_) {}
       }
       if (links.isEmpty) {
+        ref.read(transferSnapshotProvider.notifier).state =
+            const TransferSnapshot(
+              state: TransferState.failed,
+              error: 'Could not connect over Wi-Fi or USB.',
+            );
         if (mounted) {
           notice(
             context,
@@ -120,16 +256,23 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
         file: file,
         links: links,
         maxInFlightBytes: config.maxInFlightMb * 1024 * 1024,
+        waitForApproval: true,
+        senderName: _localDeviceName(),
+        estimatedMaxMbps: caps?.estimatedMaxMbps,
       );
       if (mounted) {
         notice(
           context,
-          result.state == TransferState.completed
-              ? 'Sent ${result.fileName} over ${links.length} link(s)'
-              : (result.error ?? 'Transfer ended'),
+          switch (result.state) {
+            TransferState.completed =>
+              'Sent ${result.fileName} over ${links.length} stream(s)',
+            TransferState.declined => 'Receiver declined the file',
+            _ => result.error ?? 'Transfer ended',
+          },
         );
       }
     } finally {
+      _activeEngine = null;
       for (final l in links) {
         await l.close();
       }
@@ -140,9 +283,10 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     final discovery = ref.read(lanDiscoveryProvider);
     if (receiving) {
       _activeEngine?.cancel();
+      _activeEngine = null;
       await _receiverServer?.close();
       _receiverServer = null;
-      discovery.setReceiving(false);
+      discovery.stopReceivingBeacon();
       setState(() => receiving = false);
       return;
     }
@@ -152,8 +296,18 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
         LanDiscovery.defaultTransferPort,
         shared: true,
       );
+      final config = ref.read(transferConfigProvider);
+      final caps = await ref.read(localCapabilitiesProvider.future);
       _receiverServer = server;
-      discovery.setReceiving(true);
+      await discovery.startReceivingBeacon(
+        localId: ref.read(transferDeviceIdProvider),
+        localName: _localDeviceName(),
+        transferPort: LanDiscovery.defaultTransferPort,
+        mediums: config.enabledMediums,
+        maxEstimatedMbps: caps.estimatedMaxMbps,
+        hasUsb3: caps.hasUsb3,
+        cpuCores: caps.cpuCores,
+      );
       setState(() => receiving = true);
       if (mounted) {
         notice(
@@ -161,28 +315,61 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
           'Ready to receive — visible to nearby Vaulty devices',
         );
       }
-      final links = <TransferLink>[];
+
       var linkId = 1;
       server.listen((socket) {
         final medium = socket.address.address == '127.0.0.1'
             ? TransferMedium.usb
             : TransferMedium.wifi;
-        links.add(
-          TcpTransferLink(id: linkId++, medium: medium, socket: socket),
+        final link = TcpTransferLink(
+          id: linkId++,
+          medium: medium,
+          socket: socket,
         );
-        if (links.length == 1) {
-          final outDir = Directory(
-            '${Directory.systemTemp.path}${Platform.pathSeparator}vaulty-received',
-          );
-          _activeEngine = MultiPathEngine(
-            onSnapshot: (snap) {
-              if (mounted) {
-                ref.read(transferSnapshotProvider.notifier).state = snap;
-              }
-            },
-          );
-          _activeEngine!.receiveFile(outputDir: outDir, links: links);
+
+        // If a receive session is already active, attach sockets #2..N directly!
+        if (_activeEngine != null) {
+          _activeEngine!.attachReceiverLink(link);
+          return;
         }
+
+        peakSpeedBps = 0;
+        final outDir = _resolveOutputDir();
+        final engine = MultiPathEngine(
+          onSnapshot: (snap) {
+            if (mounted) {
+              if (snap.aggregateSpeedBps > peakSpeedBps) {
+                peakSpeedBps = snap.aggregateSpeedBps;
+              }
+              ref.read(transferSnapshotProvider.notifier).state = snap;
+            }
+          },
+        );
+        _activeEngine = engine;
+        engine
+            .receiveFile(
+              outputDir: outDir,
+              links: [link],
+              onApprovalRequest: _confirmIncomingFile,
+            )
+            .then((result) {
+              if (mounted) {
+                notice(
+                  context,
+                  switch (result.state) {
+                    TransferState.completed =>
+                      'Saved ${result.fileName} to ${result.outputPath}',
+                    TransferState.declined => 'Declined ${result.fileName}',
+                    _ => result.error ?? 'Receive ended',
+                  },
+                );
+              }
+            })
+            .whenComplete(() {
+              if (identical(_activeEngine, engine)) {
+                _activeEngine = null;
+              }
+            });
       });
     } catch (e) {
       if (mounted) {
@@ -199,17 +386,26 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     final addrs = ref.watch(localAddressesProvider).valueOrNull;
     final caps = ref.watch(localCapabilitiesProvider).valueOrNull;
 
+    final isIndeterminate =
+        snap.state == TransferState.scanning ||
+        snap.state == TransferState.preparing ||
+        snap.state == TransferState.waitingApproval ||
+        snap.state == TransferState.reconstructing ||
+        snap.state == TransferState.verifying;
+
     return AppPage(
       title: 'Direct Share',
       subtitle: 'Bond Wi-Fi & USB for maximum local speed.',
       actions: [
         AppIconButton(
-          label: 'Refresh devices',
+          label: scanning ? 'Scanning…' : 'Scan nearby devices',
           icon: AppIcons.refresh,
-          onPressed: () {
-            _startDiscovery();
-            ref.invalidate(localAddressesProvider);
-          },
+          onPressed: scanning
+              ? null
+              : () {
+                  _scanDevices();
+                  ref.invalidate(localAddressesProvider);
+                },
         ),
       ],
       children: [
@@ -268,7 +464,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
             ),
           ),
 
-        // 1. Primary Receive Card (big, unmistakable click target)
+        // 1. Primary Receive Card
         AppCard(
           padding: const EdgeInsets.all(Space.md),
           child: Column(
@@ -331,7 +527,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
           ),
         ),
 
-        // 2. Live Progress Card
+        // 2. Live Sequential Progress Card
         if (snap.state != TransferState.idle)
           RepaintBoundary(
             child: AppCard(
@@ -351,34 +547,65 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                         ),
                       ),
                       StatusPill(
-                        snap.state.name.toUpperCase(),
-                        tone: snap.state == TransferState.completed
-                            ? StatusTone.healthy
-                            : snap.state == TransferState.failed
-                            ? StatusTone.danger
-                            : StatusTone.neutral,
+                        _stateLabel(snap.state),
+                        tone: _stateTone(snap.state),
                       ),
                     ],
                   ),
                   const SizedBox(height: Space.sm),
-                  StatBar(value: snap.progress, label: 'Transfer progress'),
+                  if (isIndeterminate)
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: const LinearProgressIndicator(minHeight: 8),
+                    )
+                  else
+                    StatBar(value: snap.progress, label: 'Transfer progress'),
                   const SizedBox(height: Space.sm),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          '${bytesLabel(snap.transferredBytes)} / ${bytesLabel(snap.totalBytes)} · ${snap.completedChunks}/${snap.totalChunks} chunks',
+                  if (snap.totalBytes > 0)
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '${bytesLabel(snap.transferredBytes)} / ${bytesLabel(snap.totalBytes)} · ${snap.completedChunks}/${snap.totalChunks} chunks',
+                            style: context.mutedCaption,
+                          ),
+                        ),
+                        Text(
+                          '${(snap.progress * 100).toStringAsFixed(0)}%',
+                          style: context.type.labelLarge?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ],
+                    ),
+                  if (snap.state == TransferState.transferring &&
+                      snap.aggregateSpeedBps > 0) ...[
+                    const SizedBox(height: Space.xs),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '${bytesLabel(snap.aggregateSpeedBps.round())}/s${peakSpeedBps > 0 ? ' (peak ${bytesLabel(peakSpeedBps.round())}/s)' : ''}',
+                            style: context.type.labelLarge?.copyWith(
+                              color: context.colors.primary,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          'ETA ${_formatEta((snap.totalBytes - snap.transferredBytes).toDouble(), snap.aggregateSpeedBps)}',
                           style: context.mutedCaption,
                         ),
-                      ),
-                      Text(
-                        '${bytesLabel(snap.aggregateSpeedBps.round())}/s${peakSpeedBps > 0 ? ' (peak ${bytesLabel(peakSpeedBps.round())}/s)' : ''}',
-                        style: context.type.labelLarge?.copyWith(
-                          color: context.colors.primary,
-                        ),
-                      ),
-                    ],
-                  ),
+                      ],
+                    ),
+                  ],
+                  if (snap.outputPath != null &&
+                      snap.state == TransferState.completed) ...[
+                    const SizedBox(height: Space.xs),
+                    Text(
+                      'Saved to: ${snap.outputPath}',
+                      style: context.mutedCaption,
+                    ),
+                  ],
                   if (snap.hedgedChunks > 0 || snap.retriedChunks > 0) ...[
                     const SizedBox(height: Space.xs),
                     Text(
@@ -395,18 +622,37 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
             ),
           ),
 
-        // 3. Auto-Discovered Nearby Devices (ready receivers highlighted first)
+        // 3. On-Demand Nearby Devices Card
         AppCard(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              SectionHeader(
-                'Nearby devices',
-                subtitle: peers.isEmpty
-                    ? 'Scanning Wi-Fi automatically…'
-                    : '${peers.length} found · receivers shown first',
+              Row(
+                children: [
+                  Expanded(
+                    child: SectionHeader(
+                      'Nearby devices',
+                      subtitle: scanning
+                          ? 'Scanning Wi-Fi for 4 seconds…'
+                          : peers.isEmpty
+                          ? 'Tap Refresh to scan nearby receivers'
+                          : '${peers.length} found · receivers shown first',
+                    ),
+                  ),
+                  TextButton.icon(
+                    onPressed: scanning ? null : _scanDevices,
+                    icon: scanning
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(AppIcons.refresh, size: 18),
+                    label: Text(scanning ? 'Scanning' : 'Refresh'),
+                  ),
+                ],
               ),
-              if (peers.isEmpty)
+              if (scanning && peers.isEmpty)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: Space.sm),
                   child: Row(
@@ -419,11 +665,19 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                       const SizedBox(width: Space.sm),
                       Expanded(
                         child: Text(
-                          'Open Direct Share and tap Start receiving on the other device.',
+                          'Looking for devices waiting to receive…',
                           style: context.mutedCaption,
                         ),
                       ),
                     ],
+                  ),
+                )
+              else if (peers.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: Space.sm),
+                  child: Text(
+                    'No devices found yet. Open Direct Share and tap Start receiving on the other device, then press Refresh.',
+                    style: context.mutedCaption,
                   ),
                 )
               else
@@ -621,6 +875,32 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
       ],
     );
   }
+}
+
+class _ApprovalRow extends StatelessWidget {
+  const _ApprovalRow({required this.label, required this.value});
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      SizedBox(
+        width: 72,
+        child: Text(
+          label,
+          style: context.mutedCaption?.copyWith(fontWeight: FontWeight.w600),
+        ),
+      ),
+      Expanded(
+        child: Text(
+          value,
+          style: context.type.bodyMedium?.copyWith(fontWeight: FontWeight.w500),
+        ),
+      ),
+    ],
+  );
 }
 
 extension _IfEmpty on String {

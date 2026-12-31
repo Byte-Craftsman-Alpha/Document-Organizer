@@ -242,4 +242,146 @@ void main() {
       await dir.delete(recursive: true);
     }
   });
+
+  test('Dynamic attachReceiverLink + approval handshake transfers all chunks', () async {
+    final dir = await Directory.systemTemp.createTemp('vaulty-attach-');
+    try {
+      final rand = Random(99);
+      final payload = Uint8List.fromList(
+        List.generate(2 * 1024 * 1024 + 54321, (_) => rand.nextInt(256)),
+      );
+      final srcFile = File('${dir.path}/lan_test.bin');
+      await srcFile.writeAsBytes(payload);
+      final expectedHash = ChunkDiskIO.sha256Hex(payload);
+
+      final outDir = Directory('${dir.path}/out');
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final clientLinks = <TransferLink>[];
+      final serverLinks = <TransferLink>[];
+      MultiPathEngine? receiverEngine;
+      Future<TransferSnapshot>? receiverFuture;
+      TransferManifest? approvalSeen;
+
+      final acceptSub = server.listen((sock) {
+        final link = TcpTransferLink(
+          id: serverLinks.length + 1,
+          medium: TransferMedium.wifi,
+          socket: sock,
+        );
+        serverLinks.add(link);
+        if (receiverEngine == null) {
+          receiverEngine = MultiPathEngine();
+          receiverFuture = receiverEngine!.receiveFile(
+            outputDir: outDir,
+            links: [link],
+            onApprovalRequest: (manifest) async {
+              approvalSeen = manifest;
+              return true;
+            },
+          );
+        } else {
+          // Simulate real LAN timing: sockets #2..#4 arrive AFTER receiveFile started.
+          receiverEngine!.attachReceiverLink(link);
+        }
+      });
+
+      for (var i = 1; i <= 4; i++) {
+        clientLinks.add(
+          await TcpTransferLink.connect(
+            id: i,
+            medium: TransferMedium.wifi,
+            host: '127.0.0.1',
+            port: server.port,
+          ),
+        );
+        if (i == 1) {
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+        }
+      }
+
+      final senderSnap = await MultiPathEngine().sendFile(
+        file: srcFile,
+        links: clientLinks,
+        waitForApproval: true,
+        senderName: 'Test-Phone',
+        estimatedMaxMbps: 42.0,
+      );
+      final receiverSnap = await receiverFuture!;
+
+      expect(approvalSeen, isNotNull);
+      expect(approvalSeen!.senderName, 'Test-Phone');
+      expect(approvalSeen!.fileName, 'lan_test.bin');
+      expect(senderSnap.state, TransferState.completed);
+      expect(receiverSnap.state, TransferState.completed);
+      expect(
+        await ChunkDiskIO.verifyWholeFile(
+          File('${outDir.path}/lan_test.bin'),
+          expectedHash,
+        ),
+        isTrue,
+      );
+
+      for (final l in [...clientLinks, ...serverLinks]) {
+        await l.close();
+      }
+      await acceptSub.cancel();
+      await server.close();
+    } finally {
+      await dir.delete(recursive: true);
+    }
+  });
+
+  test('Receiver decline aborts transfer cleanly with declined state', () async {
+    final dir = await Directory.systemTemp.createTemp('vaulty-decline-');
+    try {
+      final srcFile = File('${dir.path}/secret.bin');
+      await srcFile.writeAsBytes(Uint8List(128 * 1024));
+      final outDir = Directory('${dir.path}/out');
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final serverLinks = <TransferLink>[];
+      Future<TransferSnapshot>? receiverFuture;
+
+      final acceptSub = server.listen((sock) {
+        final link = TcpTransferLink(
+          id: 1,
+          medium: TransferMedium.wifi,
+          socket: sock,
+        );
+        serverLinks.add(link);
+        receiverFuture = MultiPathEngine().receiveFile(
+          outputDir: outDir,
+          links: [link],
+          onApprovalRequest: (_) async => false,
+        );
+      });
+
+      final clientLink = await TcpTransferLink.connect(
+        id: 1,
+        medium: TransferMedium.wifi,
+        host: '127.0.0.1',
+        port: server.port,
+      );
+
+      final senderSnap = await MultiPathEngine().sendFile(
+        file: srcFile,
+        links: [clientLink],
+        waitForApproval: true,
+        senderName: 'Sender-PC',
+      );
+      final receiverSnap = await receiverFuture!;
+
+      expect(senderSnap.state, TransferState.declined);
+      expect(receiverSnap.state, TransferState.declined);
+      expect(File('${outDir.path}/secret.bin').existsSync(), isFalse);
+
+      await clientLink.close();
+      for (final l in serverLinks) {
+        await l.close();
+      }
+      await acceptSub.cancel();
+      await server.close();
+    } finally {
+      await dir.delete(recursive: true);
+    }
+  });
 }
