@@ -100,8 +100,8 @@ class CapabilityDetector {
 
     final hasFastLan = hasEthernet || lan.isNotEmpty;
     final double estMbps = (hasUsb3 ? 280.0 : (hasUsbLink ? 30.0 : 0.0)) +
-        (hasEthernet ? 110.0 : (hasFastLan ? 40.0 : 0.0));
-    final finalEst = estMbps > 0 ? estMbps : 35.0;
+        (hasEthernet ? 110.0 : (hasFastLan ? (Platform.isAndroid ? 5.0 : 25.0) : 0.0));
+    final finalEst = estMbps > 0 ? estMbps : 5.0;
 
     final int streams = hasUsb3 || hasEthernet
         ? (cores >= 4 ? 6 : 4)

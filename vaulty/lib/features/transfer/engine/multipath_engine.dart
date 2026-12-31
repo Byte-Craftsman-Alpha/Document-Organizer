@@ -119,6 +119,24 @@ class MultiPathEngine {
     final completer = Completer<void>();
     var approved = !waitForApproval;
     var declined = false;
+    String? fatalError;
+    var lastProgressMs = DateTime.now().millisecondsSinceEpoch;
+    final sendSpeedSw = Stopwatch();
+    if (!waitForApproval) sendSpeedSw.start();
+    var peakSendBps = 0.0;
+
+    int ackedBytes() => (scheduler.completedCount * manifest.chunkSize).clamp(
+      0,
+      manifest.sizeBytes,
+    );
+
+    double currentSendBps() {
+      final sec = sendSpeedSw.elapsedMilliseconds / 1000.0;
+      if (sec <= 0.1 || ackedBytes() == 0) return 0;
+      final bps = ackedBytes() / sec;
+      if (bps > peakSendBps) peakSendBps = bps;
+      return bps;
+    }
 
     void emit(TransferState state, {String? error}) {
       onSnapshot?.call(
@@ -126,14 +144,10 @@ class MultiPathEngine {
           state: state,
           fileName: manifest.fileName,
           totalBytes: manifest.sizeBytes,
-          transferredBytes:
-              (scheduler.completedCount * manifest.chunkSize).clamp(
-                0,
-                manifest.sizeBytes,
-              ),
+          transferredBytes: ackedBytes(),
           completedChunks: scheduler.completedCount,
           totalChunks: manifest.totalChunks,
-          aggregateSpeedBps: scheduler.aggregateSpeedBps,
+          aggregateSpeedBps: currentSendBps(),
           hedgedChunks: scheduler.hedgedCount,
           retriedChunks: scheduler.retriedCount,
           links: scheduler.metrics,
@@ -167,6 +181,18 @@ class MultiPathEngine {
 
     Future<void> pump() async {
       if (_cancelled || !approved || declined || completer.isCompleted) return;
+      final anyConnected = _links.values.any((l) => l.isConnected);
+      if (!anyConnected) {
+        fatalError = 'Connection lost (Wi-Fi dropped).';
+        if (!completer.isCompleted) completer.complete();
+        return;
+      }
+      final idleMs = DateTime.now().millisecondsSinceEpoch - lastProgressMs;
+      if (idleMs > 20000) {
+        fatalError = 'Transfer stalled — no response from receiver (20s).';
+        if (!completer.isCompleted) completer.complete();
+        return;
+      }
       final dispatches = scheduler.pollDispatches();
       for (final d in dispatches) {
         final link = _links[d.linkId];
@@ -228,6 +254,10 @@ class MultiPathEngine {
                     );
               if (frame.type == FrameType.approve) {
                 approved = true;
+                lastProgressMs = DateTime.now().millisecondsSinceEpoch;
+                sendSpeedSw
+                  ..reset()
+                  ..start();
                 if (!approvalCompleter.isCompleted) {
                   approvalCompleter.complete(true);
                 }
@@ -241,6 +271,7 @@ class MultiPathEngine {
               } else if (frame.type == FrameType.ack) {
                 final (index, status) = ChunkCodec.decodeAck(plain);
                 if (status == 0) {
+                  lastProgressMs = DateTime.now().millisecondsSinceEpoch;
                   scheduler.markAcked(index, link.id);
                 } else {
                   scheduler.markFailed(index, link.id);
@@ -333,18 +364,28 @@ class MultiPathEngine {
         }
       }
 
+      final finalState = _cancelled
+          ? TransferState.cancelled
+          : declined
+          ? TransferState.declined
+          : (fatalError != null || !scheduler.isComplete)
+          ? TransferState.failed
+          : TransferState.completed;
       final finalSnap = TransferSnapshot(
-        state: _cancelled ? TransferState.cancelled : TransferState.completed,
+        state: finalState,
         fileName: manifest.fileName,
         totalBytes: manifest.sizeBytes,
-        transferredBytes: manifest.sizeBytes,
-        completedChunks: manifest.totalChunks,
+        transferredBytes: finalState == TransferState.completed
+            ? manifest.sizeBytes
+            : ackedBytes(),
+        completedChunks: scheduler.completedCount,
         totalChunks: manifest.totalChunks,
-        aggregateSpeedBps: scheduler.aggregateSpeedBps,
+        aggregateSpeedBps: currentSendBps() > 0 ? currentSendBps() : peakSendBps,
         hedgedChunks: scheduler.hedgedCount,
         retriedChunks: scheduler.retriedCount,
         links: scheduler.metrics,
         pairingPin: crypto?.pairingPin,
+        error: fatalError,
       );
       onSnapshot?.call(finalSnap);
       return finalSnap;
@@ -385,6 +426,8 @@ class MultiPathEngine {
     final doneCompleter = Completer<void>();
     var declined = false;
     var receivedBytes = 0;
+    var lastRecvMs = DateTime.now().millisecondsSinceEpoch;
+    String? recvError;
     final speedSw = Stopwatch()..start();
     var peakBps = 0.0;
 
@@ -461,6 +504,10 @@ class MultiPathEngine {
                   nonce: frame.nonce,
                   frameTypeCode: frame.type.code,
                 );
+          // Reset stall watchdog on ANY received frame after approval.
+          if (manifestReady.isCompleted) {
+            lastRecvMs = DateTime.now().millisecondsSinceEpoch;
+          }
           if (frame.type == FrameType.manifest) {
             if (!manifestReady.isCompleted) {
               final incoming = TransferManifest.fromJson(
@@ -496,6 +543,7 @@ class MultiPathEngine {
               }
               raf = await outputFile!.open(mode: FileMode.writeOnlyAppend);
               await raf!.truncate(incoming.sizeBytes);
+              lastRecvMs = DateTime.now().millisecondsSinceEpoch;
               speedSw.reset();
               speedSw.start();
               manifestReady.complete();
@@ -562,6 +610,7 @@ class MultiPathEngine {
             await serialIo(() => ChunkDiskIO.writeChunk(raf!, offset, data));
             bitmask!.set(index);
             receivedBytes += data.length;
+            lastRecvMs = DateTime.now().millisecondsSinceEpoch;
             if (bitmask!.completedCount % 16 == 0 || bitmask!.isComplete) {
               await serialIo(
                 () => ChunkDiskIO.saveCheckpoint(
@@ -595,12 +644,25 @@ class MultiPathEngine {
     }
 
     _receiverAttacher = subscribeLink;
+    Timer? stallTimer;
     try {
       for (final link in links) {
         subscribeLink(link);
       }
 
+      // Watchdog: abort cleanly if Wi-Fi drops or transfer stalls for >20s.
+      stallTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+        if (doneCompleter.isCompleted || !manifestReady.isCompleted) return;
+        if (declined || bitmask == null) return;
+        final idleMs = DateTime.now().millisecondsSinceEpoch - lastRecvMs;
+        if (idleMs > 20000 && !bitmask!.isComplete) {
+          recvError = 'Connection lost — no data received for 20s (check Wi-Fi).';
+          doneCompleter.complete();
+        }
+      });
+
       await doneCompleter.future;
+      stallTimer.cancel();
       if (declined) {
         final snap = TransferSnapshot(
           state: TransferState.declined,
@@ -608,6 +670,28 @@ class MultiPathEngine {
           totalBytes: manifest?.sizeBytes ?? 0,
           totalChunks: manifest?.totalChunks ?? 0,
           error: 'Transfer declined.',
+        );
+        onSnapshot?.call(snap);
+        return snap;
+      }
+      if (recvError != null) {
+        await raf?.flush();
+        await raf?.close();
+        raf = null;
+        final snap = TransferSnapshot(
+          state: TransferState.failed,
+          fileName: manifest?.fileName,
+          totalBytes: manifest?.sizeBytes ?? 0,
+          transferredBytes: (manifest == null || bitmask == null)
+              ? 0
+              : (bitmask!.completedCount * manifest!.chunkSize).clamp(
+                  0,
+                  manifest!.sizeBytes,
+                ),
+          completedChunks: bitmask?.completedCount ?? 0,
+          totalChunks: manifest?.totalChunks ?? 0,
+          aggregateSpeedBps: currentBps(),
+          error: recvError,
         );
         onSnapshot?.call(snap);
         return snap;

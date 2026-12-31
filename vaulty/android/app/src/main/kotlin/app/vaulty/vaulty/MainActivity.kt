@@ -81,6 +81,7 @@ class MainActivity : FlutterFragmentActivity() {
         renewalChannel=MethodChannel(engine.dartExecutor.binaryMessenger,"app.vaulty/renewals").also { bridge ->
             bridge.setMethodCallHandler { call,result ->
                 if(call.method=="takeOpen") {val open=openRenewals;openRenewals=false;result.success(open)}
+                else if(call.method=="deviceName") {result.success(android.os.Build.MODEL ?: "Android")}
                 else worker.execute {
                     try {
                         val value:Any?=when(call.method) {

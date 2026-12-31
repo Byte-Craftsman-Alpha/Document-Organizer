@@ -40,7 +40,7 @@ class DynamicScheduler {
     required this.totalChunks,
     required int Function(int index) chunkLength,
     this.maxInFlightBytes = 8 * 1024 * 1024,
-    this.maxHedgesPerChunk = 2,
+    this.maxHedgesPerChunk = 1,
     this.hedgeRatio = 0.7,
     List<int>? initialMissing,
   }) : _chunkLength = chunkLength,
@@ -144,53 +144,92 @@ class DynamicScheduler {
       );
     }
 
-    // 2. Straggler racing (hedging) when another active link can finish a chunk sooner.
-    if (activeLinks.length > 1 && totalInFlightBytes < maxInFlightBytes) {
+    // 2. Timeout recovery & straggler racing (hedging).
+    // IMPORTANT: Never block timeout/hedge recovery when totalInFlightBytes == maxInFlightBytes!
+    // Otherwise a single dropped/slow chunk permanently deadlocks the transfer.
+    if (activeLinks.isNotEmpty) {
+      final stalledToRequeue = <(int, int)>[];
       for (final entry in _inFlightByChunk.entries) {
         final chunkIndex = entry.key;
         if (_completed.contains(chunkIndex)) continue;
-        final hedges = _hedgeCounts[chunkIndex] ?? 0;
-        if (hedges >= maxHedgesPerChunk) continue;
         final flights = entry.value;
         if (flights.isEmpty) continue;
         final size = _chunkLength(chunkIndex);
-        final usedLinks = flights.map((f) => f.linkId).toSet();
 
-        // Fastest remaining ETA among links currently carrying this chunk.
-        var bestCurrentRemaining = double.infinity;
-        for (final f in flights) {
-          final m = _links[f.linkId];
-          if (m == null || m.state != LinkState.active) continue;
-          final elapsed = clock.difference(f.startedAt).inMilliseconds / 1000.0;
-          final estTotal = (f.sizeBytes / m.speedBps.clamp(1024, 1e10)) +
-              (m.rttMs / 1000.0);
-          final rem = (estTotal - elapsed).clamp(0.0, 60.0);
-          if (rem < bestCurrentRemaining) bestCurrentRemaining = rem;
+        // If a chunk has been in-flight for >6s with no ACK, re-dispatch it ONCE!
+        final oldest = flights
+            .map((f) => clock.difference(f.startedAt).inMilliseconds)
+            .reduce((a, b) => a > b ? a : b);
+        if (oldest > 6000) {
+          final usedLinks = flights.map((f) => f.linkId).toSet();
+          LinkMetrics? rescue;
+          for (final candidate in activeLinks) {
+            if (!usedLinks.contains(candidate.linkId)) {
+              rescue = candidate;
+              break;
+            }
+          }
+          rescue ??= activeLinks.first;
+          if ((_hedgeCounts[chunkIndex] ?? 0) < maxHedgesPerChunk) {
+            _hedgeCounts[chunkIndex] = (_hedgeCounts[chunkIndex] ?? 0) + 1;
+            hedgedCount++;
+            stalledToRequeue.add((chunkIndex, rescue.linkId));
+            out.add(
+              ScheduledDispatch(
+                chunkIndex: chunkIndex,
+                linkId: rescue.linkId,
+                isHedge: true,
+              ),
+            );
+          }
+          continue;
         }
 
-        // Check if an unused active link beats hedgeRatio * remaining.
-        LinkMetrics? racer;
-        var racerEta = double.infinity;
-        for (final candidate in activeLinks) {
-          if (usedLinks.contains(candidate.linkId)) continue;
-          final eta = candidate.estimateEtaSeconds(size);
-          if (eta < hedgeRatio * bestCurrentRemaining && eta < racerEta) {
-            racerEta = eta;
-            racer = candidate;
+        // Fast hedging when multiple links are active and memory budget has room.
+        if (activeLinks.length > 1 && totalInFlightBytes < maxInFlightBytes) {
+          final hedges = _hedgeCounts[chunkIndex] ?? 0;
+          if (hedges >= maxHedgesPerChunk) continue;
+          final usedLinks = flights.map((f) => f.linkId).toSet();
+
+          var bestCurrentRemaining = double.infinity;
+          for (final f in flights) {
+            final m = _links[f.linkId];
+            if (m == null || m.state != LinkState.active) continue;
+            final elapsed =
+                clock.difference(f.startedAt).inMilliseconds / 1000.0;
+            final estTotal = (f.sizeBytes / m.speedBps.clamp(1024, 1e10)) +
+                (m.rttMs / 1000.0);
+            final rem = (estTotal - elapsed).clamp(0.0, 60.0);
+            if (rem < bestCurrentRemaining) bestCurrentRemaining = rem;
+          }
+
+          LinkMetrics? racer;
+          var racerEta = double.infinity;
+          for (final candidate in activeLinks) {
+            if (usedLinks.contains(candidate.linkId)) continue;
+            final eta = candidate.estimateEtaSeconds(size);
+            if (eta < hedgeRatio * bestCurrentRemaining && eta < racerEta) {
+              racerEta = eta;
+              racer = candidate;
+            }
+          }
+          if (racer != null) {
+            _hedgeCounts[chunkIndex] = hedges + 1;
+            hedgedCount++;
+            _assign(chunkIndex, size, racer.linkId, clock, isHedge: true);
+            out.add(
+              ScheduledDispatch(
+                chunkIndex: chunkIndex,
+                linkId: racer.linkId,
+                isHedge: true,
+              ),
+            );
           }
         }
-        if (racer != null) {
-          _hedgeCounts[chunkIndex] = hedges + 1;
-          hedgedCount++;
-          _assign(chunkIndex, size, racer.linkId, clock, isHedge: true);
-          out.add(
-            ScheduledDispatch(
-              chunkIndex: chunkIndex,
-              linkId: racer.linkId,
-              isHedge: true,
-            ),
-          );
-        }
+      }
+      for (final (ci, lid) in stalledToRequeue) {
+        final size = _chunkLength(ci);
+        _assign(ci, size, lid, clock, isHedge: true);
       }
     }
 
@@ -220,7 +259,9 @@ class DynamicScheduler {
     LinkMetrics? best;
     var bestEta = double.infinity;
     for (final l in active) {
-      final eta = l.estimateEtaSeconds(extraBytes);
+      // Spread initial load across all parallel streams instead of dumping 8 chunks on L1.
+      final eta = l.estimateEtaSeconds(extraBytes) +
+          (l.inFlightBytes / (1024 * 1024)) * 0.05;
       if (eta < bestEta) {
         bestEta = eta;
         best = l;

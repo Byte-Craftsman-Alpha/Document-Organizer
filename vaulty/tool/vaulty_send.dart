@@ -1,0 +1,64 @@
+import 'dart:io';
+import 'package:vaulty/features/transfer/data/lan_discovery.dart';
+import 'package:vaulty/features/transfer/domain/transfer_models.dart';
+import 'package:vaulty/features/transfer/engine/multipath_engine.dart';
+import 'package:vaulty/features/transfer/engine/transfer_transport.dart';
+
+/// CLI sender using the exact same MultiPathEngine as the Flutter GUI.
+/// Usage: dart run tool/vaulty_send.dart <host> <file_path> [streams=4] [port=45789]
+Future<void> main(List<String> args) async {
+  if (args.length < 2) {
+    stderr.writeln('Usage: dart run tool/vaulty_send.dart <host> <file_path> [streams] [port]');
+    exit(64);
+  }
+  final host = args[0];
+  final file = File(args[1]);
+  final streams = args.length >= 3 ? int.parse(args[2]) : 4;
+  final port = args.length >= 4 ? int.parse(args[3]) : LanDiscovery.defaultTransferPort;
+  if (!await file.exists()) {
+    stderr.writeln('File not found: ${file.path}');
+    exit(66);
+  }
+  final size = await file.length();
+  stdout.writeln('Sending ${file.path} ($size bytes) to $host:$port over $streams stream(s)...');
+
+  final links = <TransferLink>[];
+  for (var i = 1; i <= streams; i++) {
+    links.add(
+      await TcpTransferLink.connect(
+        id: i,
+        medium: host == '127.0.0.1' ? TransferMedium.usb : TransferMedium.wifi,
+        host: host,
+        port: port,
+      ),
+    );
+  }
+
+  final sw = Stopwatch()..start();
+  final engine = MultiPathEngine(
+    onSnapshot: (s) {
+      final pct = (s.progress * 100).toStringAsFixed(0);
+      final mbps = (s.aggregateSpeedBps / (1024 * 1024)).toStringAsFixed(2);
+      stdout.writeln(
+        '[${s.state.name}] $pct% (${s.completedChunks}/${s.totalChunks}) $mbps MB/s${s.error != null ? ' ERR=${s.error}' : ''}',
+      );
+    },
+  );
+  final result = await engine.sendFile(
+    file: file,
+    links: links,
+    waitForApproval: true,
+    senderName: '${Platform.localHostname} (Linux Desktop)',
+    estimatedMaxMbps: 5.0,
+  );
+  sw.stop();
+  for (final l in links) {
+    await l.close();
+  }
+  final totalSec = sw.elapsedMilliseconds / 1000.0;
+  final realMbps = (size / (1024 * 1024)) / (totalSec > 0 ? totalSec : 1);
+  stdout.writeln(
+    'FINAL: state=${result.state.name} elapsed=${totalSec.toStringAsFixed(2)}s avg=${realMbps.toStringAsFixed(2)} MB/s chunks=${result.completedChunks}/${result.totalChunks}',
+  );
+  exit(result.state == TransferState.completed ? 0 : 1);
+}

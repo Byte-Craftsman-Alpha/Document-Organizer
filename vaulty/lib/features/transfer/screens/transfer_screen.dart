@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/utils/format.dart';
 import '../../../core/widgets/app_widgets.dart';
@@ -27,11 +28,32 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
   bool receiving = false;
   bool scanning = false;
   double peakSpeedBps = 0;
+  String? _resolvedDeviceName;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _scanDevices());
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await _loadDeviceName();
+      if (mounted) _scanDevices();
+    });
+  }
+
+  Future<void> _loadDeviceName() async {
+    if (Platform.isAndroid) {
+      try {
+        const ch = MethodChannel('app.vaulty/renewals');
+        final model = await ch.invokeMethod<String>('deviceName');
+        if (model != null && model.trim().isNotEmpty) {
+          _resolvedDeviceName = model.trim();
+          return;
+        }
+      } catch (_) {}
+    }
+    final host = Platform.localHostname.trim();
+    _resolvedDeviceName = (host.isNotEmpty && host != 'localhost')
+        ? host
+        : '${Platform.operatingSystem.toUpperCase()} Device';
   }
 
   @override
@@ -45,8 +67,11 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
   }
 
   String _localDeviceName() {
+    if (_resolvedDeviceName != null && _resolvedDeviceName!.isNotEmpty) {
+      return _resolvedDeviceName!;
+    }
     final host = Platform.localHostname.trim();
-    if (host.isNotEmpty) return host;
+    if (host.isNotEmpty && host != 'localhost') return host;
     return '${Platform.operatingSystem.toUpperCase()} Device';
   }
 
@@ -82,17 +107,36 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     _ => StatusTone.neutral,
   };
 
-  Directory _resolveOutputDir() {
+  Future<Directory> _resolveOutputDir() async {
+    if (Platform.isAndroid) {
+      for (final candidate in const [
+        '/storage/emulated/0/Download/VaultyReceived',
+        '/storage/emulated/0/Android/data/app.vaulty.vaulty/files/VaultyReceived',
+      ]) {
+        try {
+          final dir = Directory(candidate);
+          await dir.create(recursive: true);
+          final probe = File('$candidate/.write_test');
+          await probe.writeAsString('ok', flush: true);
+          await probe.delete();
+          return dir;
+        } catch (_) {}
+      }
+    }
     final envHome =
         Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'];
     if (envHome != null && envHome.isNotEmpty) {
-      return Directory(
+      final dir = Directory(
         '$envHome${Platform.pathSeparator}Downloads${Platform.pathSeparator}VaultyReceived',
       );
+      await dir.create(recursive: true);
+      return dir;
     }
-    return Directory(
+    final fallback = Directory(
       '${Directory.systemTemp.path}${Platform.pathSeparator}vaulty-received',
     );
+    await fallback.create(recursive: true);
+    return fallback;
   }
 
   /// On-demand 4-second LAN scan. Never polls continuously in background.
@@ -316,6 +360,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
         );
       }
 
+      final outDir = await _resolveOutputDir();
       var linkId = 1;
       server.listen((socket) {
         final medium = socket.address.address == '127.0.0.1'
@@ -334,7 +379,6 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
         }
 
         peakSpeedBps = 0;
-        final outDir = _resolveOutputDir();
         final engine = MultiPathEngine(
           onSnapshot: (snap) {
             if (mounted) {
