@@ -2,20 +2,23 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart' as c;
 import 'package:cryptography/cryptography.dart';
+import 'direct_share_ffi.dart';
 
 /// End-to-end encryption for multi-path transfers:
 /// - Ephemeral X25519 ECDH key agreement
 /// - HKDF-SHA256 session key derivation
 /// - Deterministic 6-digit SAS pairing PIN
-/// - AES-256-GCM authenticated encryption with partitioned nonce space
+/// - Hardware-accelerated AES-256-GCM via Rust FFI (AES-NI / PCLMULQDQ on x86_64)
+///   with identical pure-Dart fallback (`package:cryptography`)
 class TransferCrypto {
-  TransferCrypto._(this._sessionKey, this.pairingPin);
+  TransferCrypto._(this._sessionKey, this._rawKey, this.pairingPin);
 
   static final _x25519 = X25519();
   static final _hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
   static final _aesGcm = AesGcm.with256bits();
 
   final SecretKey _sessionKey;
+  final Uint8List _rawKey;
   final String pairingPin;
 
   static Future<SimpleKeyPair> generateKeyPair() => _x25519.newKeyPair();
@@ -44,7 +47,7 @@ class TransferCrypto {
       nonce: utf8.encode(salt),
       info: utf8.encode('vaulty-aes-256-gcm'),
     );
-    final keyBytes = await derived.extractBytes();
+    final keyBytes = Uint8List.fromList(await derived.extractBytes());
     final pinDigest = c.sha256.convert(keyBytes).bytes;
     final pinInt =
         ((pinDigest[0] << 24) |
@@ -53,7 +56,7 @@ class TransferCrypto {
                 pinDigest[3]) &
             0x7FFFFFFF;
     final pin = (pinInt % 1000000).toString().padLeft(6, '0');
-    return TransferCrypto._(derived, pin);
+    return TransferCrypto._(derived, keyBytes, pin);
   }
 
   /// Builds a collision-free 12-byte nonce partitioned by (linkId, counter, direction).
@@ -76,6 +79,13 @@ class TransferCrypto {
     required Uint8List nonce,
     required int frameTypeCode,
   }) async {
+    final native = DirectShareFfi.instance.tryAes256GcmSeal(
+      key: _rawKey,
+      nonce: nonce,
+      frameTypeCode: frameTypeCode,
+      plaintext: plaintext,
+    );
+    if (native != null) return native;
     final box = await _aesGcm.encrypt(
       plaintext,
       secretKey: _sessionKey,
@@ -88,11 +98,43 @@ class TransferCrypto {
     return out;
   }
 
+  /// Zero-copy scatter seal of `prefix || body` (avoids allocating a giant combined plaintext buffer).
+  Future<Uint8List> sealParts({
+    required Uint8List prefix,
+    required Uint8List body,
+    required Uint8List nonce,
+    required int frameTypeCode,
+  }) async {
+    final native = DirectShareFfi.instance.tryAes256GcmSealParts(
+      key: _rawKey,
+      nonce: nonce,
+      frameTypeCode: frameTypeCode,
+      prefix: prefix,
+      body: body,
+    );
+    if (native != null) return native;
+    final combined = Uint8List(prefix.length + body.length);
+    combined.setRange(0, prefix.length, prefix);
+    combined.setRange(prefix.length, combined.length, body);
+    return seal(
+      plaintext: combined,
+      nonce: nonce,
+      frameTypeCode: frameTypeCode,
+    );
+  }
+
   Future<Uint8List> open({
     required Uint8List ciphertextWithTag,
     required Uint8List nonce,
     required int frameTypeCode,
   }) async {
+    final native = DirectShareFfi.instance.tryAes256GcmOpen(
+      key: _rawKey,
+      nonce: nonce,
+      frameTypeCode: frameTypeCode,
+      ciphertextWithTag: ciphertextWithTag,
+    );
+    if (native != null) return native;
     if (ciphertextWithTag.length < 16) {
       throw const FormatException('Ciphertext shorter than GCM tag');
     }

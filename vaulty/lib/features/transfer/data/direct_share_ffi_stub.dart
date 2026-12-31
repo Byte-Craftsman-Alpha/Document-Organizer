@@ -9,6 +9,8 @@ class DirectShareFfi {
   bool get isNativeLoaded => false;
   bool get isChunkerLoaded => false;
   bool get hasLz4 => false;
+  bool get hasAesGcm => false;
+  bool get hasSha256 => false;
   bool get isFullyAccelerated => false;
 
   int protocolVersion() => 1;
@@ -62,4 +64,28 @@ class DirectShareFfi {
     required int offset,
     required Uint8List data,
   }) => false;
+
+  String? trySha256Hex(Uint8List data) => null;
+
+  Uint8List? tryAes256GcmSeal({
+    required Uint8List key,
+    required Uint8List nonce,
+    required int frameTypeCode,
+    required Uint8List plaintext,
+  }) => null;
+
+  Uint8List? tryAes256GcmSealParts({
+    required Uint8List key,
+    required Uint8List nonce,
+    required int frameTypeCode,
+    required Uint8List prefix,
+    required Uint8List body,
+  }) => null;
+
+  Uint8List? tryAes256GcmOpen({
+    required Uint8List key,
+    required Uint8List nonce,
+    required int frameTypeCode,
+    required Uint8List ciphertextWithTag,
+  }) => null;
 }

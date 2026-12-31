@@ -101,13 +101,13 @@ pub fn select_compression(
 }
 
 /// Pure-Rust, zero-dependency **LZ4 block** compressor (spec-compliant format).
-/// Optimized for high throughput (~500+ MB/s release) and bounded stack/heap usage.
-/// Returns compressed bytes (without frame header; caller stores original length).
-pub fn lz4_compress_block(input: &[u8]) -> Vec<u8> {
+/// Writes directly into `out` with zero heap allocation. Returns `Some(written)`
+/// on success, or `None` immediately if output would exceed `out.len()`.
+pub fn lz4_compress_block_into(input: &[u8], out: &mut [u8]) -> Option<usize> {
     if input.is_empty() {
-        return Vec::new();
+        return Some(0);
     }
-    // 16 KiB hash table (4096 entries × u32) fits entirely in L1 CPU cache!
+    // 16 KiB hash table (4096 entries × u32) fits entirely in L1 CPU cache.
     const HASH_BITS: usize = 12;
     const HASH_SIZE: usize = 1 << HASH_BITS;
     const MIN_MATCH: usize = 4;
@@ -115,12 +115,10 @@ pub fn lz4_compress_block(input: &[u8]) -> Vec<u8> {
     const MF_LIMIT: usize = 12;
 
     let len = input.len();
-    let max_out = len + (len / 255) + 16;
-    let mut out = Vec::with_capacity(max_out.min(len + 64).max(32));
+    let mut op: usize = 0;
 
     if len < MF_LIMIT {
-        write_lz4_literals(&mut out, input, 0, len);
-        return out;
+        return write_lz4_literals_into(out, op, input, 0, len);
     }
 
     let mut table = [0u32; HASH_SIZE];
@@ -159,8 +157,7 @@ pub fn lz4_compress_block(input: &[u8]) -> Vec<u8> {
             step = find_match_attempts >> 6;
             find_match_attempts += 1;
             if ip > mflimit_pos {
-                write_lz4_literals(&mut out, input, anchor, len - anchor);
-                return out;
+                return write_lz4_literals_into(out, op, input, anchor, len - anchor);
             }
         }
 
@@ -194,8 +191,11 @@ pub fn lz4_compress_block(input: &[u8]) -> Vec<u8> {
         }
 
         let match_len = m_end - ip - MIN_MATCH;
-        let token_idx = out.len();
-        out.push(0);
+        if op >= out.len() {
+            return None;
+        }
+        let token_idx = op;
+        op += 1;
 
         let lit_nibble = lit_len.min(15) as u8;
         let match_nibble = match_len.min(15) as u8;
@@ -204,22 +204,45 @@ pub fn lz4_compress_block(input: &[u8]) -> Vec<u8> {
         if lit_len >= 15 {
             let mut rem = lit_len - 15;
             while rem >= 255 {
-                out.push(255);
+                if op >= out.len() {
+                    return None;
+                }
+                out[op] = 255;
+                op += 1;
                 rem -= 255;
             }
-            out.push(rem as u8);
+            if op >= out.len() {
+                return None;
+            }
+            out[op] = rem as u8;
+            op += 1;
         }
-        out.extend_from_slice(&input[anchor..anchor + lit_len]);
+        if op + lit_len + 2 > out.len() {
+            return None;
+        }
+        out[op..op + lit_len].copy_from_slice(&input[anchor..anchor + lit_len]);
+        op += lit_len;
 
-        out.extend_from_slice(&offset.to_le_bytes());
+        let off_bytes = offset.to_le_bytes();
+        out[op] = off_bytes[0];
+        out[op + 1] = off_bytes[1];
+        op += 2;
 
         if match_len >= 15 {
             let mut rem = match_len - 15;
             while rem >= 255 {
-                out.push(255);
+                if op >= out.len() {
+                    return None;
+                }
+                out[op] = 255;
+                op += 1;
                 rem -= 255;
             }
-            out.push(rem as u8);
+            if op >= out.len() {
+                return None;
+            }
+            out[op] = rem as u8;
+            op += 1;
         }
 
         ip = m_end;
@@ -227,41 +250,78 @@ pub fn lz4_compress_block(input: &[u8]) -> Vec<u8> {
         if ip > mflimit_pos {
             break;
         }
-        // Populate hash table at end of match for better chain density
         table[hash4(read_u32(input, ip - 2))] = (ip - 2) as u32;
     }
 
-    write_lz4_literals(&mut out, input, anchor, len - anchor);
-    out
+    write_lz4_literals_into(out, op, input, anchor, len - anchor)
 }
 
 #[inline]
-fn write_lz4_literals(out: &mut Vec<u8>, input: &[u8], start: usize, lit_len: usize) {
+fn write_lz4_literals_into(
+    out: &mut [u8],
+    mut op: usize,
+    input: &[u8],
+    start: usize,
+    lit_len: usize,
+) -> Option<usize> {
+    if op >= out.len() {
+        return None;
+    }
     let token = lit_len.min(15) as u8;
-    out.push(token << 4);
+    out[op] = token << 4;
+    op += 1;
     if lit_len >= 15 {
         let mut rem = lit_len - 15;
         while rem >= 255 {
-            out.push(255);
+            if op >= out.len() {
+                return None;
+            }
+            out[op] = 255;
+            op += 1;
             rem -= 255;
         }
-        out.push(rem as u8);
+        if op >= out.len() {
+            return None;
+        }
+        out[op] = rem as u8;
+        op += 1;
     }
-    out.extend_from_slice(&input[start..start + lit_len]);
+    if op + lit_len > out.len() {
+        return None;
+    }
+    out[op..op + lit_len].copy_from_slice(&input[start..start + lit_len]);
+    Some(op + lit_len)
 }
 
-/// Pure-Rust, bounds-checked **LZ4 block** decompressor.
-/// Guarantees zero out-of-bounds access or unbounded allocation against malformed frames.
-pub fn lz4_decompress_block(input: &[u8], expected_len: usize) -> Result<Vec<u8>, &'static str> {
-    if expected_len == 0 {
-        return Ok(Vec::new());
+/// Pure-Rust, zero-dependency **LZ4 block** compressor (spec-compliant format).
+/// Returns compressed bytes (without frame header; caller stores original length).
+pub fn lz4_compress_block(input: &[u8]) -> Vec<u8> {
+    if input.is_empty() {
+        return Vec::new();
     }
-    // Guard against zip-bomb / malformed length headers (max 32 MiB per chunk).
-    if expected_len > 32 * 1024 * 1024 {
+    let max_out = input.len() + (input.len() / 255) + 16;
+    let mut out = vec![0u8; max_out];
+    let n = lz4_compress_block_into(input, &mut out).expect("max_out always fits");
+    out.truncate(n);
+    out
+}
+
+/// Pure-Rust, bounds-checked, **zero-allocation** LZ4 block decompressor.
+/// Writes directly into `out[..expected_len]` to eliminate extra heap copies.
+pub fn lz4_decompress_block_into(
+    input: &[u8],
+    out: &mut [u8],
+    expected_len: usize,
+) -> Result<usize, &'static str> {
+    if expected_len == 0 {
+        return Ok(0);
+    }
+    if expected_len > 32 * 1024 * 1024 || expected_len > out.len() {
         return Err("LZ4 expected output exceeds safety limit");
     }
-    let mut out = Vec::with_capacity(expected_len);
+    let dst = &mut out[..expected_len];
     let mut ip = 0usize;
+    let mut op = 0usize;
     let src_len = input.len();
 
     while ip < src_len {
@@ -284,11 +344,13 @@ pub fn lz4_decompress_block(input: &[u8], expected_len: usize) -> Result<Vec<u8>
         }
 
         let lit_end = ip.checked_add(lit_len).ok_or("LZ4 literal overflow")?;
-        if lit_end > src_len || out.len().checked_add(lit_len).map(|n| n > expected_len).unwrap_or(true) {
+        let next_op = op.checked_add(lit_len).ok_or("LZ4 literal overflow")?;
+        if lit_end > src_len || next_op > expected_len {
             return Err("LZ4 literal out of bounds");
         }
-        out.extend_from_slice(&input[ip..lit_end]);
+        dst[op..next_op].copy_from_slice(&input[ip..lit_end]);
         ip = lit_end;
+        op = next_op;
 
         if ip >= src_len {
             break;
@@ -298,7 +360,7 @@ pub fn lz4_decompress_block(input: &[u8], expected_len: usize) -> Result<Vec<u8>
         }
         let offset = u16::from_le_bytes([input[ip], input[ip + 1]]) as usize;
         ip += 2;
-        if offset == 0 || offset > out.len() {
+        if offset == 0 || offset > op {
             return Err("Invalid LZ4 match offset");
         }
 
@@ -318,25 +380,41 @@ pub fn lz4_decompress_block(input: &[u8], expected_len: usize) -> Result<Vec<u8>
         }
         match_len = match_len.checked_add(4).ok_or("LZ4 match overflow")?;
 
-        if out.len().checked_add(match_len).map(|n| n > expected_len).unwrap_or(true) {
+        let end_op = op.checked_add(match_len).ok_or("LZ4 match overflow")?;
+        if end_op > expected_len {
             return Err("LZ4 match exceeds expected output");
         }
 
-        // Fast non-overlapping copy when offset >= match_len; safe byte-by-byte for RLE overlap.
-        let copy_start = out.len() - offset;
-        if offset >= match_len {
-            out.extend_from_within(copy_start..copy_start + match_len);
+        let copy_start = op - offset;
+        if offset == 1 {
+            let fill_byte = dst[copy_start];
+            dst[op..end_op].fill(fill_byte);
+        } else if offset >= match_len {
+            dst.copy_within(copy_start..copy_start + match_len, op);
         } else {
             for k in 0..match_len {
-                let b = out[copy_start + k];
-                out.push(b);
+                dst[op + k] = dst[copy_start + k];
             }
         }
+        op = end_op;
     }
 
-    if out.len() != expected_len {
+    if op != expected_len {
         return Err("LZ4 decompressed length mismatch");
     }
+    Ok(op)
+}
+
+/// Pure-Rust, bounds-checked **LZ4 block** decompressor (allocating helper).
+pub fn lz4_decompress_block(input: &[u8], expected_len: usize) -> Result<Vec<u8>, &'static str> {
+    if expected_len == 0 {
+        return Ok(Vec::new());
+    }
+    if expected_len > 32 * 1024 * 1024 {
+        return Err("LZ4 expected output exceeds safety limit");
+    }
+    let mut out = vec![0u8; expected_len];
+    lz4_decompress_block_into(input, &mut out, expected_len)?;
     Ok(out)
 }
 

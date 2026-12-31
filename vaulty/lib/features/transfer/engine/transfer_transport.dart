@@ -11,6 +11,24 @@ abstract class TransferLink {
   bool get isConnected;
   Stream<TransferFrame> get frames;
   Future<void> sendFrame(TransferFrame frame);
+
+  /// Zero-copy scatter frame write: sends `frameHeader || prefix || payload`
+  /// without allocating or copying a combined multi-megabyte payload buffer.
+  Future<void> sendFrameParts({
+    required FrameType type,
+    required Uint8List nonce,
+    Uint8List? prefix,
+    required Uint8List payload,
+  }) {
+    if (prefix == null || prefix.isEmpty) {
+      return sendFrame(TransferFrame(type: type, nonce: nonce, payload: payload));
+    }
+    final merged = Uint8List(prefix.length + payload.length);
+    merged.setRange(0, prefix.length, prefix);
+    merged.setRange(prefix.length, merged.length, payload);
+    return sendFrame(TransferFrame(type: type, nonce: nonce, payload: merged));
+  }
+
   Future<void> close();
 }
 
@@ -88,15 +106,36 @@ class TcpTransferLink implements TransferLink {
   Stream<TransferFrame> get frames => _controller.stream;
 
   @override
-  Future<void> sendFrame(TransferFrame frame) {
+  Future<void> sendFrame(TransferFrame frame) => sendFrameParts(
+    type: frame.type,
+    nonce: frame.nonce,
+    payload: frame.payload,
+  );
+
+  @override
+  Future<void> sendFrameParts({
+    required FrameType type,
+    required Uint8List nonce,
+    Uint8List? prefix,
+    required Uint8List payload,
+  }) {
     if (!_connected) return Future.error(const SocketException('Link closed'));
-    final encoded = frame.encode();
+    final prefixLen = prefix?.length ?? 0;
+    final payloadLen = prefixLen + payload.length;
+    final header = TransferFrame.encodeHeader(
+      type: type,
+      nonce: nonce,
+      payloadLength: payloadLen,
+    );
+    final totalLen = header.length + payloadLen;
     final job = _writeTail.then((_) async {
       if (!_connected) return;
-      _socket.add(encoded);
+      _socket.add(header);
+      if (prefix != null && prefix.isNotEmpty) _socket.add(prefix);
+      if (payload.isNotEmpty) _socket.add(payload);
       // Do NOT await _socket.flush() per chunk on large transfers — flushing stalls
       // the OS TCP send window and cuts multi-stream throughput dramatically.
-      if (encoded.length < 4096) {
+      if (totalLen < 4096) {
         await _socket.flush();
       }
     });

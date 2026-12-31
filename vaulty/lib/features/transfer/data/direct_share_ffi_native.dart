@@ -140,6 +140,84 @@ typedef _VaultyReconstructChunkDart = int Function(
   int dataLen,
 );
 
+typedef _VaultySha256Native = ffi.Int32 Function(
+  ffi.Pointer<ffi.Uint8> dataPtr,
+  ffi.Size dataLen,
+  ffi.Pointer<ffi.Uint8> outDigestPtr,
+);
+typedef _VaultySha256Dart = int Function(
+  ffi.Pointer<ffi.Uint8> dataPtr,
+  int dataLen,
+  ffi.Pointer<ffi.Uint8> outDigestPtr,
+);
+
+typedef _VaultyAes256GcmSealNative = ffi.Int64 Function(
+  ffi.Pointer<ffi.Uint8> keyPtr,
+  ffi.Pointer<ffi.Uint8> noncePtr,
+  ffi.Pointer<ffi.Uint8> aadPtr,
+  ffi.Size aadLen,
+  ffi.Pointer<ffi.Uint8> ptPtr,
+  ffi.Size ptLen,
+  ffi.Pointer<ffi.Uint8> outPtr,
+  ffi.Size outCap,
+);
+typedef _VaultyAes256GcmSealDart = int Function(
+  ffi.Pointer<ffi.Uint8> keyPtr,
+  ffi.Pointer<ffi.Uint8> noncePtr,
+  ffi.Pointer<ffi.Uint8> aadPtr,
+  int aadLen,
+  ffi.Pointer<ffi.Uint8> ptPtr,
+  int ptLen,
+  ffi.Pointer<ffi.Uint8> outPtr,
+  int outCap,
+);
+
+typedef _VaultyAes256GcmSealPartsNative = ffi.Int64 Function(
+  ffi.Pointer<ffi.Uint8> keyPtr,
+  ffi.Pointer<ffi.Uint8> noncePtr,
+  ffi.Pointer<ffi.Uint8> aadPtr,
+  ffi.Size aadLen,
+  ffi.Pointer<ffi.Uint8> prefixPtr,
+  ffi.Size prefixLen,
+  ffi.Pointer<ffi.Uint8> bodyPtr,
+  ffi.Size bodyLen,
+  ffi.Pointer<ffi.Uint8> outPtr,
+  ffi.Size outCap,
+);
+typedef _VaultyAes256GcmSealPartsDart = int Function(
+  ffi.Pointer<ffi.Uint8> keyPtr,
+  ffi.Pointer<ffi.Uint8> noncePtr,
+  ffi.Pointer<ffi.Uint8> aadPtr,
+  int aadLen,
+  ffi.Pointer<ffi.Uint8> prefixPtr,
+  int prefixLen,
+  ffi.Pointer<ffi.Uint8> bodyPtr,
+  int bodyLen,
+  ffi.Pointer<ffi.Uint8> outPtr,
+  int outCap,
+);
+
+typedef _VaultyAes256GcmOpenNative = ffi.Int64 Function(
+  ffi.Pointer<ffi.Uint8> keyPtr,
+  ffi.Pointer<ffi.Uint8> noncePtr,
+  ffi.Pointer<ffi.Uint8> aadPtr,
+  ffi.Size aadLen,
+  ffi.Pointer<ffi.Uint8> ctTagPtr,
+  ffi.Size ctTagLen,
+  ffi.Pointer<ffi.Uint8> outPtr,
+  ffi.Size outCap,
+);
+typedef _VaultyAes256GcmOpenDart = int Function(
+  ffi.Pointer<ffi.Uint8> keyPtr,
+  ffi.Pointer<ffi.Uint8> noncePtr,
+  ffi.Pointer<ffi.Uint8> aadPtr,
+  int aadLen,
+  ffi.Pointer<ffi.Uint8> ctTagPtr,
+  int ctTagLen,
+  ffi.Pointer<ffi.Uint8> outPtr,
+  int outCap,
+);
+
 /// Pure-Dart `dart:ffi` bridge (CLI AOT & Flutter safe — zero Flutter imports)
 /// to Vaulty's compiled Rust background libraries:
 /// - `direct_share_core` (protocol, adaptive chunking, entropy probe, pure-Rust LZ4 codec, fused hash+compress/decompress)
@@ -217,6 +295,26 @@ class DirectShareFfi {
           ? _chunkerLib!.lookupFunction<_VaultyReconstructChunkNative, _VaultyReconstructChunkDart>(
               'vaulty_reconstruct_chunk',
             )
+          : null,
+      _sha256 = _chunkerLib?.providesSymbol('vaulty_sha256') == true
+          ? _chunkerLib!.lookupFunction<_VaultySha256Native, _VaultySha256Dart>(
+              'vaulty_sha256',
+            )
+          : null,
+      _aesSeal = _chunkerLib?.providesSymbol('vaulty_aes256_gcm_seal') == true
+          ? _chunkerLib!.lookupFunction<_VaultyAes256GcmSealNative, _VaultyAes256GcmSealDart>(
+              'vaulty_aes256_gcm_seal',
+            )
+          : null,
+      _aesSealParts = _chunkerLib?.providesSymbol('vaulty_aes256_gcm_seal_parts') == true
+          ? _chunkerLib!.lookupFunction<_VaultyAes256GcmSealPartsNative, _VaultyAes256GcmSealPartsDart>(
+              'vaulty_aes256_gcm_seal_parts',
+            )
+          : null,
+      _aesOpen = _chunkerLib?.providesSymbol('vaulty_aes256_gcm_open') == true
+          ? _chunkerLib!.lookupFunction<_VaultyAes256GcmOpenNative, _VaultyAes256GcmOpenDart>(
+              'vaulty_aes256_gcm_open',
+            )
           : null;
 
   final ffi.DynamicLibrary? _coreLib;
@@ -237,15 +335,34 @@ class DirectShareFfi {
   final _VaultyVerifyFnv64Dart? _verifyFnv64;
   final _VaultyHashFileChunksDart? _hashFileChunks;
   final _VaultyReconstructChunkDart? _reconstructChunk;
+  final _VaultySha256Dart? _sha256;
+  final _VaultyAes256GcmSealDart? _aesSeal;
+  final _VaultyAes256GcmSealPartsDart? _aesSealParts;
+  final _VaultyAes256GcmOpenDart? _aesOpen;
 
   // Reusable native scratch buffers (Dart isolates are single-threaded, so zero locking).
   ffi.Pointer<ffi.Uint8> _inBuf = ffi.nullptr;
   int _inCap = 0;
   ffi.Pointer<ffi.Uint8> _outBuf = ffi.nullptr;
   int _outCap = 0;
+  ffi.Pointer<ffi.Uint8> _prefixBuf = ffi.nullptr;
+  int _prefixCap = 0;
+  final ffi.Pointer<ffi.Uint8> _keyBuf = malloc.allocate<ffi.Uint8>(32);
+  final ffi.Pointer<ffi.Uint8> _nonceBuf = malloc.allocate<ffi.Uint8>(12);
+  final ffi.Pointer<ffi.Uint8> _aadBuf = malloc.allocate<ffi.Uint8>(16);
+  final ffi.Pointer<ffi.Uint8> _digestBuf = malloc.allocate<ffi.Uint8>(32);
   final ffi.Pointer<ffi.Uint64> _hashOut = malloc.allocate<ffi.Uint64>(
     ffi.sizeOf<ffi.Uint64>(),
   );
+
+  ffi.Pointer<ffi.Uint8> _ensurePrefix(int need) {
+    if (_prefixCap < need) {
+      if (_prefixBuf != ffi.nullptr) malloc.free(_prefixBuf);
+      _prefixCap = need < 256 ? 256 : need;
+      _prefixBuf = malloc.allocate<ffi.Uint8>(_prefixCap);
+    }
+    return _prefixBuf;
+  }
 
   ffi.Pointer<ffi.Uint8> _ensureIn(int need) {
     if (_inCap < need) {
@@ -278,6 +395,8 @@ class DirectShareFfi {
   bool get isNativeLoaded => _coreLib != null;
   bool get isChunkerLoaded => _chunkerLib != null;
   bool get hasLz4 => _hashAndLz4Compress != null && _lz4DecompressAndHash != null;
+  bool get hasAesGcm => _aesSeal != null && _aesOpen != null;
+  bool get hasSha256 => _sha256 != null;
   bool get isFullyAccelerated => isNativeLoaded && isChunkerLoaded;
 
   static List<String> _candidates(String baseName) {
@@ -510,5 +629,126 @@ class DirectShareFfi {
     } finally {
       malloc.free(pathPtr);
     }
+  }
+
+  /// Hardware-accelerated SHA-256 hex digest via Rust `sha2` (runtime SHA-NI on x86_64).
+  String? trySha256Hex(Uint8List data) {
+    final fn = _sha256;
+    if (fn == null) return null;
+    final inPtr = data.isEmpty ? ffi.nullptr.cast<ffi.Uint8>() : _ensureIn(data.length);
+    if (data.isNotEmpty) {
+      inPtr.asTypedList(data.length).setRange(0, data.length, data);
+    }
+    if (fn(inPtr, data.length, _digestBuf) != 0) return null;
+    final bytes = _digestBuf.asTypedList(32);
+    final sb = StringBuffer();
+    for (var i = 0; i < 32; i++) {
+      sb.write(bytes[i].toRadixString(16).padLeft(2, '0'));
+    }
+    return sb.toString();
+  }
+
+  /// Hardware-accelerated AES-256-GCM seal (`ciphertext || 16B tag`).
+  Uint8List? tryAes256GcmSeal({
+    required Uint8List key,
+    required Uint8List nonce,
+    required int frameTypeCode,
+    required Uint8List plaintext,
+  }) {
+    final fn = _aesSeal;
+    if (fn == null || key.length != 32 || nonce.length != 12) return null;
+    _keyBuf.asTypedList(32).setRange(0, 32, key);
+    _nonceBuf.asTypedList(12).setRange(0, 12, nonce);
+    _aadBuf[0] = frameTypeCode & 0xFF;
+    final inPtr = plaintext.isEmpty ? ffi.nullptr.cast<ffi.Uint8>() : _ensureIn(plaintext.length);
+    if (plaintext.isNotEmpty) {
+      inPtr.asTypedList(plaintext.length).setRange(0, plaintext.length, plaintext);
+    }
+    final outCap = plaintext.length + 16;
+    final outPtr = _ensureOut(outCap);
+    final n = fn(_keyBuf, _nonceBuf, _aadBuf, 1, inPtr, plaintext.length, outPtr, outCap);
+    if (n != outCap) return null;
+    return Uint8List.fromList(outPtr.asTypedList(outCap));
+  }
+
+  /// Zero-copy scatter AES-256-GCM seal of `prefix || body` (`ciphertext || 16B tag`).
+  Uint8List? tryAes256GcmSealParts({
+    required Uint8List key,
+    required Uint8List nonce,
+    required int frameTypeCode,
+    required Uint8List prefix,
+    required Uint8List body,
+  }) {
+    final fn = _aesSealParts;
+    if (fn == null || key.length != 32 || nonce.length != 12) return null;
+    _keyBuf.asTypedList(32).setRange(0, 32, key);
+    _nonceBuf.asTypedList(12).setRange(0, 12, nonce);
+    _aadBuf[0] = frameTypeCode & 0xFF;
+    final pPtr = prefix.isEmpty ? ffi.nullptr.cast<ffi.Uint8>() : _ensurePrefix(prefix.length);
+    if (prefix.isNotEmpty) {
+      pPtr.asTypedList(prefix.length).setRange(0, prefix.length, prefix);
+    }
+    final bPtr = body.isEmpty ? ffi.nullptr.cast<ffi.Uint8>() : _ensureIn(body.length);
+    if (body.isNotEmpty) {
+      bPtr.asTypedList(body.length).setRange(0, body.length, body);
+    }
+    final outCap = prefix.length + body.length + 16;
+    final outPtr = _ensureOut(outCap);
+    final n = fn(
+      _keyBuf,
+      _nonceBuf,
+      _aadBuf,
+      1,
+      pPtr,
+      prefix.length,
+      bPtr,
+      body.length,
+      outPtr,
+      outCap,
+    );
+    if (n != outCap) return null;
+    return Uint8List.fromList(outPtr.asTypedList(outCap));
+  }
+
+  /// Hardware-accelerated AES-256-GCM open (`plaintext`, or `null` if unavailable,
+  /// throws [FormatException] on authentication tag mismatch!).
+  Uint8List? tryAes256GcmOpen({
+    required Uint8List key,
+    required Uint8List nonce,
+    required int frameTypeCode,
+    required Uint8List ciphertextWithTag,
+  }) {
+    final fn = _aesOpen;
+    if (fn == null || key.length != 32 || nonce.length != 12) return null;
+    if (ciphertextWithTag.length < 16) {
+      throw const FormatException('Ciphertext shorter than GCM tag');
+    }
+    _keyBuf.asTypedList(32).setRange(0, 32, key);
+    _nonceBuf.asTypedList(12).setRange(0, 12, nonce);
+    _aadBuf[0] = frameTypeCode & 0xFF;
+    final inPtr = _ensureIn(ciphertextWithTag.length);
+    inPtr.asTypedList(ciphertextWithTag.length).setRange(
+      0,
+      ciphertextWithTag.length,
+      ciphertextWithTag,
+    );
+    final ptLen = ciphertextWithTag.length - 16;
+    final outPtr = ptLen == 0 ? ffi.nullptr.cast<ffi.Uint8>() : _ensureOut(ptLen);
+    final n = fn(
+      _keyBuf,
+      _nonceBuf,
+      _aadBuf,
+      1,
+      inPtr,
+      ciphertextWithTag.length,
+      outPtr,
+      ptLen,
+    );
+    if (n == -2) {
+      throw const FormatException('AES-256-GCM authentication tag mismatch');
+    }
+    if (n != ptLen) return null;
+    if (ptLen == 0) return Uint8List(0);
+    return Uint8List.fromList(outPtr.asTypedList(ptLen));
   }
 }

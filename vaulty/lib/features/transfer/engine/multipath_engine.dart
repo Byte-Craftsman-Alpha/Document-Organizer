@@ -34,6 +34,7 @@ class MultiPathEngine {
   bool _paused = false;
   String? _activePin;
   void Function(TransferLink link)? _receiverAttacher;
+  final _pendingReceiverLinks = <TransferLink>[];
   Future<void> Function(FrameType type)? _controlSender;
   void Function()? _forceCancel;
   void Function()? _onPausedChanged;
@@ -49,8 +50,14 @@ class MultiPathEngine {
 
   /// Dynamically attaches a newly accepted socket (#2, #3, #4, USB, etc.) to
   /// an active [receiveFile] session so all parallel streams are processed!
+  /// Queues links safely if they arrive before [receiveFile] finishes setup.
   void attachReceiverLink(TransferLink link) {
-    _receiverAttacher?.call(link);
+    final attacher = _receiverAttacher;
+    if (attacher != null) {
+      attacher(link);
+    } else {
+      _pendingReceiverLinks.add(link);
+    }
   }
 
   /// Pauses active transfer and notifies the remote peer over the wire.
@@ -186,6 +193,7 @@ class MultiPathEngine {
     var lastProgressMs = DateTime.now().millisecondsSinceEpoch;
     var lastEmitMs = 0;
     final ackedSet = <int>{};
+    final lastLinkActivityMs = <int, int>{};
     var exactAckedBytes = 0;
     final sendSpeedSw = Stopwatch();
     if (!waitForApproval) sendSpeedSw.start();
@@ -253,9 +261,36 @@ class MultiPathEngine {
               nonce: nonce,
               frameTypeCode: type.code,
             );
-      await link.sendFrame(
-        TransferFrame(type: type, nonce: nonce, payload: payload),
+      await link.sendFrameParts(type: type, nonce: nonce, payload: payload);
+    }
+
+    Future<void> sendChunkParts(
+      TransferLink link,
+      FrameType type,
+      Uint8List chunkHeader,
+      Uint8List wireData,
+    ) async {
+      final nonce = TransferCrypto.buildNonce(
+        linkId: link.id,
+        counter: _nextCounter(link.id),
+        isSender: true,
       );
+      if (sessionCrypto == null || !encryptChunks) {
+        await link.sendFrameParts(
+          type: type,
+          nonce: nonce,
+          prefix: chunkHeader,
+          payload: wireData,
+        );
+        return;
+      }
+      final sealed = await sessionCrypto!.sealParts(
+        prefix: chunkHeader,
+        body: wireData,
+        nonce: nonce,
+        frameTypeCode: type.code,
+      );
+      await link.sendFrameParts(type: type, nonce: nonce, payload: sealed);
     }
 
     _controlSender = (type) async {
@@ -331,22 +366,21 @@ class MultiPathEngine {
                     peerSupportsLz4: peerSupportsLz4,
                     estThroughputMbps: liveMbps,
                   );
-              final body = useStreamHash
-                  ? ChunkCodec.encodeChunkWithHash(
+              final chunkHeader = useStreamHash
+                  ? ChunkCodec.encodeStreamChunkHeader(
                       d.chunkIndex,
                       d.chunkIndex * manifest.chunkSize,
                       hash16,
-                      wireData,
                     )
-                  : ChunkCodec.encodeChunk(
+                  : ChunkCodec.encodeChunkHeader(
                       d.chunkIndex,
                       d.chunkIndex * manifest.chunkSize,
-                      wireData,
                     );
-              await sendEncrypted(
+              await sendChunkParts(
                 link,
                 compressed ? FrameType.compressedChunk : FrameType.chunk,
-                body,
+                chunkHeader,
+                wireData,
               );
             } catch (_) {
               scheduler.markFailed(d.chunkIndex, d.linkId);
@@ -434,6 +468,7 @@ class MultiPathEngine {
                 }
                 if (!completer.isCompleted) completer.complete();
               } else if (frame.type == FrameType.bitmask) {
+                lastLinkActivityMs[link.id] = DateTime.now().millisecondsSinceEpoch;
                 // Reconcile already-verified chunks from receiver checkpoint.
                 final bm = ChunkBitmask.fromBase64(
                   manifest.totalChunks,
@@ -470,9 +505,11 @@ class MultiPathEngine {
                   completeAckCompleter.complete(status == 0);
                 }
               } else if (frame.type == FrameType.ack) {
+                final nowMs = DateTime.now().millisecondsSinceEpoch;
+                lastLinkActivityMs[link.id] = nowMs;
                 final (index, status) = ChunkCodec.decodeAck(plain);
                 if (status == 0) {
-                  lastProgressMs = DateTime.now().millisecondsSinceEpoch;
+                  lastProgressMs = nowMs;
                   if (ackedSet.add(index)) {
                     exactAckedBytes += manifest.lengthOfChunk(index);
                   }
@@ -482,10 +519,12 @@ class MultiPathEngine {
                 }
                 await pump();
               } else if (frame.type == FrameType.nack) {
+                lastLinkActivityMs[link.id] = DateTime.now().millisecondsSinceEpoch;
                 final (index, _) = ChunkCodec.decodeAck(plain);
                 scheduler.markFailed(index, link.id);
                 await pump();
               } else if (frame.type == FrameType.pong && plain.length >= 8) {
+                lastLinkActivityMs[link.id] = DateTime.now().millisecondsSinceEpoch;
                 final sentMs = ByteData.sublistView(plain).getInt64(0);
                 final rtt =
                     (DateTime.now().millisecondsSinceEpoch - sentMs).toDouble();
@@ -564,24 +603,41 @@ class MultiPathEngine {
 
       emit(TransferState.transferring);
 
+      final startActivityMs = DateTime.now().millisecondsSinceEpoch;
+      for (final l in _links.values) {
+        lastLinkActivityMs[l.id] = startActivityMs;
+      }
       _schedulerTimer = Timer.periodic(
         const Duration(milliseconds: 200),
         (_) => pump(),
       );
       _pingTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
         final ts = Uint8List(8);
-        ByteData.sublistView(ts).setInt64(
-          0,
-          DateTime.now().millisecondsSinceEpoch,
+        ByteData.sublistView(ts).setInt64(0, nowMs);
+        final healthyPeerExists = _links.values.any(
+          (l) =>
+              l.isConnected &&
+              (nowMs - (lastLinkActivityMs[l.id] ?? startActivityMs)) < 2500,
         );
+        var degradedAny = false;
         for (final l in _links.values) {
-          if (l.isConnected) {
-            try {
-              await sendEncrypted(l, FrameType.ping, ts);
-            } catch (_) {
-              scheduler.updateLinkState(l.id, LinkState.degraded);
-            }
+          if (!l.isConnected) continue;
+          final silentMs = nowMs - (lastLinkActivityMs[l.id] ?? startActivityMs);
+          if (healthyPeerExists && silentMs >= 4000) {
+            scheduler.updateLinkState(l.id, LinkState.degraded);
+            degradedAny = true;
+            continue;
           }
+          try {
+            await sendEncrypted(l, FrameType.ping, ts);
+          } catch (_) {
+            scheduler.updateLinkState(l.id, LinkState.degraded);
+            degradedAny = true;
+          }
+        }
+        if (degradedAny) {
+          unawaited(pump());
         }
       });
 
@@ -756,9 +812,7 @@ class MultiPathEngine {
               nonce: nonce,
               frameTypeCode: type.code,
             );
-      await link.sendFrame(
-        TransferFrame(type: type, nonce: nonce, payload: payload),
-      );
+      await link.sendFrameParts(type: type, nonce: nonce, payload: payload);
     }
 
     _controlSender = (type) async {
@@ -992,8 +1046,10 @@ class MultiPathEngine {
               FrameType.ack,
               ChunkCodec.encodeAck(index, status: 0),
             );
+            // Skip checkpoint fsync on final chunk — done handler verifies & deletes it immediately.
             if (!checkpointPending &&
-                (bitmask!.completedCount % 32 == 0 || bitmask!.isComplete)) {
+                !bitmask!.isComplete &&
+                bitmask!.completedCount % 32 == 0) {
               checkpointPending = true;
               final mSnap = manifest!;
               final bSnap = ChunkBitmask.fromBytes(
@@ -1047,6 +1103,13 @@ class MultiPathEngine {
     try {
       for (final link in links) {
         subscribeLink(link);
+      }
+      if (_pendingReceiverLinks.isNotEmpty) {
+        final queued = List<TransferLink>.from(_pendingReceiverLinks);
+        _pendingReceiverLinks.clear();
+        for (final link in queued) {
+          subscribeLink(link);
+        }
       }
 
       // Watchdog: abort cleanly if Wi-Fi drops or transfer stalls for >20s (frozen while paused).
@@ -1176,6 +1239,7 @@ class MultiPathEngine {
       _forceCancel = null;
       _onPausedChanged = null;
       _receiverAttacher = null;
+      _pendingReceiverLinks.clear();
       _cleanupTimers();
       for (final sub in _subs.values) {
         await sub.cancel();

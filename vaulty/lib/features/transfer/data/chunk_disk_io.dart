@@ -7,7 +7,9 @@ import 'package:uuid/uuid.dart';
 import '../domain/transfer_models.dart';
 import 'direct_share_ffi.dart';
 
-String _sha256HexSync(Uint8List bytes) => sha256.convert(bytes).toString();
+String _sha256HexSync(Uint8List bytes) =>
+    DirectShareFfi.instance.trySha256Hex(bytes) ??
+    sha256.convert(bytes).toString();
 
 /// Ultra-fast 64-bit integrity checksum (FNV-1a / Murmur-style mix) for wire-speed
 /// per-chunk verification without saturating CPU cores on 1+ GB files.
@@ -225,11 +227,15 @@ class ChunkDiskIO {
       DirectShareFfi.instance.tryFastChunkHashHex(bytes) ??
       _fastChunkHashSync(bytes);
 
-  /// Computes SHA-256 off the UI isolate when chunk size >= 256 KB to keep transfers fluid.
-  static Future<String> sha256HexAsync(Uint8List bytes) =>
-      bytes.length >= 256 * 1024
-          ? Isolate.run(() => _sha256HexSync(bytes))
-          : Future.value(_sha256HexSync(bytes));
+  /// Uses native Rust SHA-256 directly when loaded (avoids Isolate buffer copy);
+  /// otherwise offloads to a background isolate when chunk size >= 256 KB.
+  static Future<String> sha256HexAsync(Uint8List bytes) {
+    final native = DirectShareFfi.instance.trySha256Hex(bytes);
+    if (native != null) return Future.value(native);
+    return bytes.length >= 256 * 1024
+        ? Isolate.run(() => sha256.convert(bytes).toString())
+        : Future.value(sha256.convert(bytes).toString());
+  }
 
   /// Builds a lightweight metadata-only manifest in ~0.1 ms with zero disk reads.
   /// Chunk hashes are computed on the fly as each chunk is streamed over the wire.

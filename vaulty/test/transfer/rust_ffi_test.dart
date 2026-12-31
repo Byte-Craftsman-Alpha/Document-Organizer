@@ -2,9 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'package:crypto/crypto.dart' as c;
+import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vaulty/features/transfer/data/chunk_disk_io.dart';
 import 'package:vaulty/features/transfer/data/direct_share_ffi.dart';
+import 'package:vaulty/features/transfer/data/transfer_crypto.dart';
 import 'package:vaulty/features/transfer/domain/transfer_framing.dart';
 import 'package:vaulty/features/transfer/domain/transfer_models.dart';
 import 'package:vaulty/features/transfer/engine/multipath_engine.dart';
@@ -45,6 +48,8 @@ void main() {
       expect(ffi.isNativeLoaded, isTrue);
       expect(ffi.isChunkerLoaded, isTrue);
       expect(ffi.hasLz4, isTrue);
+      expect(ffi.hasAesGcm, isTrue);
+      expect(ffi.hasSha256, isTrue);
       expect(ffi.isFullyAccelerated, isTrue);
     }
 
@@ -350,6 +355,199 @@ void main() {
         await l.close();
       }
       await server.close();
+    } finally {
+      await tmp.delete(recursive: true);
+    }
+  });
+
+  test('Rust AES-256-GCM & SHA-256 match Dart cryptography byte-for-byte', () async {
+    final ffi = DirectShareFfi.instance;
+    final sample = _pseudoRandom(64 * 1024 + 13);
+    final dartSha = c.sha256.convert(sample).toString();
+    expect(ChunkDiskIO.sha256Hex(sample), equals(dartSha));
+    expect(await ChunkDiskIO.sha256HexAsync(sample), equals(dartSha));
+
+    final kpA = await TransferCrypto.generateKeyPair();
+    final kpB = await TransferCrypto.generateKeyPair();
+    final pubA = await TransferCrypto.exportPublicKey(kpA);
+    final pubB = await TransferCrypto.exportPublicKey(kpB);
+    final cryptoA = await TransferCrypto.derive(
+      localPair: kpA,
+      remotePublicKeyBytes: pubB,
+    );
+    final cryptoB = await TransferCrypto.derive(
+      localPair: kpB,
+      remotePublicKeyBytes: pubA,
+    );
+    expect(cryptoA.pairingPin, equals(cryptoB.pairingPin));
+
+    final prefix = ChunkCodec.encodeStreamChunkHeader(7, 7 * 1024, '0123456789abcdef');
+    final body = _pseudoRandom(128 * 1024 + 5);
+    final combined = Uint8List(prefix.length + body.length)
+      ..setRange(0, prefix.length, prefix)
+      ..setRange(prefix.length, prefix.length + body.length, body);
+    final nonce = TransferCrypto.buildNonce(linkId: 2, counter: 42, isSender: true);
+
+    final sealed1 = await cryptoA.seal(
+      plaintext: combined,
+      nonce: nonce,
+      frameTypeCode: FrameType.chunk.code,
+    );
+    final sealed2 = await cryptoA.sealParts(
+      prefix: prefix,
+      body: body,
+      nonce: nonce,
+      frameTypeCode: FrameType.chunk.code,
+    );
+    expect(sealed2, equals(sealed1));
+
+    // Cross-check against pure-Dart AesGcm.with256bits()
+    final opened = await cryptoB.open(
+      ciphertextWithTag: sealed2,
+      nonce: nonce,
+      frameTypeCode: FrameType.chunk.code,
+    );
+    expect(opened, equals(combined));
+
+    if (ffi.hasAesGcm) {
+      final tampered = Uint8List.fromList(sealed2);
+      tampered[tampered.length - 1] ^= 0x01;
+      await expectLater(
+        () => cryptoB.open(
+          ciphertextWithTag: tampered,
+          nonce: nonce,
+          frameTypeCode: FrameType.chunk.code,
+        ),
+        throwsA(isA<FormatException>()),
+      );
+      // Wrong AAD must also reject
+      await expectLater(
+        () => cryptoB.open(
+          ciphertextWithTag: sealed2,
+          nonce: nonce,
+          frameTypeCode: FrameType.ack.code,
+        ),
+        throwsA(isA<FormatException>()),
+      );
+    }
+    // Verify pure-Dart AesGcm.with256bits() and Rust vaulty_aes256_gcm_* are byte-for-byte compatible
+    final rawKey = Uint8List.fromList(List<int>.generate(32, (i) => (i * 7 + 3) & 0xFF));
+    final aesDart = AesGcm.with256bits();
+    final secretKey = SecretKey(rawKey);
+    final dartBox = await aesDart.encrypt(
+      combined,
+      secretKey: secretKey,
+      nonce: nonce,
+      aad: [FrameType.chunk.code],
+    );
+    final dartWire = Uint8List(dartBox.cipherText.length + dartBox.mac.bytes.length)
+      ..setRange(0, dartBox.cipherText.length, dartBox.cipherText)
+      ..setRange(dartBox.cipherText.length, dartBox.cipherText.length + dartBox.mac.bytes.length, dartBox.mac.bytes);
+    if (ffi.hasAesGcm) {
+      final rustWire = ffi.tryAes256GcmSeal(
+        key: rawKey,
+        nonce: nonce,
+        frameTypeCode: FrameType.chunk.code,
+        plaintext: combined,
+      );
+      expect(rustWire, equals(dartWire));
+      final rustOpened = ffi.tryAes256GcmOpen(
+        key: rawKey,
+        nonce: nonce,
+        frameTypeCode: FrameType.chunk.code,
+        ciphertextWithTag: dartWire,
+      );
+      expect(rustOpened, equals(combined));
+    }
+  });
+
+  test('4-link 64 MB binary loopback (no attach race, zero stalls, Rust AES-256-GCM)', () async {
+    final tmp = await Directory.systemTemp.createTemp('vaulty_bench_64m_');
+    try {
+      final src = File('${tmp.path}/binary64.bin');
+      final block = _pseudoRandom(1024 * 1024);
+      final raf = await src.open(mode: FileMode.write);
+      for (var i = 0; i < 64; i++) {
+        await raf.writeFrom(block);
+      }
+      await raf.close();
+      final srcSize = await src.length();
+      final srcHash = ChunkDiskIO.sha256Hex(await src.readAsBytes());
+
+      for (final mode in ['turbo_raw', 'encrypted_aes_gcm']) {
+        final encryptChunks = mode == 'encrypted_aes_gcm';
+        final outDir = Directory('${tmp.path}/out_$mode');
+        final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        final recvEngine = MultiPathEngine();
+        final recvDone = Completer<TransferSnapshot>();
+        var nextRecvId = 1;
+        server.listen((sock) {
+          final link = TcpTransferLink(
+            id: nextRecvId++,
+            medium: TransferMedium.usb,
+            socket: sock,
+          );
+          if (nextRecvId == 2) {
+            recvEngine
+                .receiveFile(
+                  outputDir: outDir,
+                  links: [link],
+                  enableEncryption: true,
+                )
+                .then(recvDone.complete);
+          } else {
+            // Fires immediately while receiveFile may still be creating outputDir!
+            recvEngine.attachReceiverLink(link);
+          }
+        });
+
+        final clientLinks = <TransferLink>[];
+        for (var i = 1; i <= 4; i++) {
+          clientLinks.add(
+            await TcpTransferLink.connect(
+              id: i,
+              medium: TransferMedium.usb,
+              host: '127.0.0.1',
+              port: server.port,
+            ),
+          );
+        }
+
+        final sendEngine = MultiPathEngine();
+        final sw = Stopwatch()..start();
+        final sendSnap = await sendEngine.sendFile(
+          file: src,
+          links: clientLinks,
+          enableEncryption: true,
+          encryptChunks: encryptChunks,
+          autoCompress: true,
+          maxInFlightBytes: 32 * 1024 * 1024,
+          overrideChunkSize: 4 * 1024 * 1024,
+          estimatedMaxMbps: 150.0,
+        );
+        final recvSnap = await recvDone.future;
+        sw.stop();
+
+        expect(sendSnap.state, equals(TransferState.completed));
+        expect(recvSnap.state, equals(TransferState.completed));
+        expect(sendSnap.retriedChunks, equals(0));
+        final outHash = ChunkDiskIO.sha256Hex(
+          await File(recvSnap.outputPath!).readAsBytes(),
+        );
+        expect(outHash, equals(srcHash));
+        final mbps = (srcSize / (1024 * 1024)) / (sw.elapsedMilliseconds / 1000.0);
+        // ignore: avoid_print
+        print(
+          'BENCH 4-link 64MB binary [$mode]: ${sw.elapsedMilliseconds} ms -> '
+          '${mbps.toStringAsFixed(1)} MB/s effective | '
+          'retries=${sendSnap.retriedChunks} hedges=${sendSnap.hedgedChunks}',
+        );
+
+        for (final l in clientLinks) {
+          await l.close();
+        }
+        await server.close();
+      }
     } finally {
       await tmp.delete(recursive: true);
     }

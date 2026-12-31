@@ -35,6 +35,26 @@ class TransferFrame {
     out.setRange(20, out.length, payload);
     return out;
   }
+
+  /// Encodes only the 20-byte frame header for zero-copy scatter socket writes.
+  static Uint8List encodeHeader({
+    required FrameType type,
+    required Uint8List nonce,
+    required int payloadLength,
+  }) {
+    if (nonce.length != 12) {
+      throw ArgumentError.value(nonce.length, 'nonce', 'Must be 12 bytes');
+    }
+    final out = Uint8List(headerSize);
+    final header = ByteData.sublistView(out);
+    out[0] = magic0;
+    out[1] = magic1;
+    out[2] = version;
+    out[3] = type.code;
+    header.setUint32(4, payloadLength, Endian.big);
+    out.setRange(8, 20, nonce);
+    return out;
+  }
 }
 
 /// Stream-safe **O(N) amortized** incremental frame parser.
@@ -166,6 +186,32 @@ abstract final class ChunkCodec {
   /// Streaming chunk codec with inline 16-byte ASCII fast hash (avoids pre-reading file twice):
   /// [chunkIndex: 4B BE][offset: 8B BE][hashAscii: 16B][rawBytes]
   static const streamHeaderBytes = 28;
+
+  /// Encodes only the 12-byte chunk header for zero-copy scatter framing/encryption.
+  static Uint8List encodeChunkHeader(int chunkIndex, int offset) {
+    final out = Uint8List(headerBytes);
+    final bd = ByteData.sublistView(out);
+    bd.setUint32(0, chunkIndex, Endian.big);
+    bd.setUint64(4, offset, Endian.big);
+    return out;
+  }
+
+  /// Encodes only the 28-byte streaming chunk header for zero-copy scatter framing/encryption.
+  static Uint8List encodeStreamChunkHeader(
+    int chunkIndex,
+    int offset,
+    String hash16,
+  ) {
+    final out = Uint8List(streamHeaderBytes);
+    final bd = ByteData.sublistView(out);
+    bd.setUint32(0, chunkIndex, Endian.big);
+    bd.setUint64(4, offset, Endian.big);
+    final hashBytes = hash16.codeUnits;
+    for (var i = 0; i < 16; i++) {
+      out[12 + i] = i < hashBytes.length ? hashBytes[i] : 0x30;
+    }
+    return out;
+  }
 
   static Uint8List encodeChunkWithHash(
     int chunkIndex,
