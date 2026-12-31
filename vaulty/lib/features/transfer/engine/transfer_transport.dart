@@ -108,6 +108,13 @@ class TcpTransferLink implements TransferLink {
     try {
       await _socket.close();
     } catch (_) {}
-    if (!_controller.isClosed) await _controller.close();
+    if (!_controller.isClosed) {
+      if (_controller.hasListener) {
+        await _controller.close();
+      } else {
+        // Avoid hanging forever on single-subscription controllers with buffered events.
+        _controller.close();
+      }
+    }
   }
 }

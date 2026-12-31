@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'package:cryptography/cryptography.dart' show SimpleKeyPair;
 import '../data/chunk_disk_io.dart';
 import '../data/transfer_crypto.dart';
 import '../domain/safe_filename.dart';
@@ -29,7 +30,14 @@ class MultiPathEngine {
   Timer? _schedulerTimer;
   Timer? _pingTimer;
   bool _cancelled = false;
+  bool _paused = false;
+  String? _activePin;
   void Function(TransferLink link)? _receiverAttacher;
+  Future<void> Function(FrameType type)? _controlSender;
+  void Function()? _onPausedChanged;
+
+  String? get pairingPin => _activePin;
+  bool get isPaused => _paused;
 
   int _nextCounter(int linkId) {
     final next = (_frameCounters[linkId] ?? 0) + 1;
@@ -43,8 +51,33 @@ class MultiPathEngine {
     _receiverAttacher?.call(link);
   }
 
+  /// Pauses active transfer and notifies the remote peer over the wire.
+  Future<void> pause() async {
+    if (_paused || _cancelled) return;
+    _paused = true;
+    _onPausedChanged?.call();
+    try {
+      await _controlSender?.call(FrameType.pause);
+    } catch (_) {}
+  }
+
+  /// Resumes a paused transfer and notifies the remote peer over the wire.
+  Future<void> resume() async {
+    if (!_paused || _cancelled) return;
+    _paused = false;
+    _onPausedChanged?.call();
+    try {
+      await _controlSender?.call(FrameType.resume);
+    } catch (_) {}
+  }
+
+  /// Cancels active transfer and notifies the remote peer over the wire immediately.
   void cancel() {
     _cancelled = true;
+    _paused = false;
+    try {
+      _controlSender?.call(FrameType.cancel);
+    } catch (_) {}
     _cleanupTimers();
   }
 
@@ -61,6 +94,7 @@ class MultiPathEngine {
     required File file,
     required List<TransferLink> links,
     TransferCrypto? crypto,
+    bool enableEncryption = false,
     int maxInFlightBytes = 8 * 1024 * 1024,
     bool fastHash = true,
     bool streamHash = true,
@@ -73,6 +107,16 @@ class MultiPathEngine {
       throw StateError('At least one active transfer link is required.');
     }
     _cancelled = false;
+    _paused = false;
+    var sessionCrypto = crypto;
+    _activePin = sessionCrypto?.pairingPin;
+    SimpleKeyPair? localKeyPair;
+    final handshakeDone = Completer<void>();
+    if (sessionCrypto != null || !enableEncryption) {
+      handshakeDone.complete();
+    } else {
+      localKeyPair = await TransferCrypto.generateKeyPair();
+    }
 
     onSnapshot?.call(
       TransferSnapshot(
@@ -117,9 +161,11 @@ class MultiPathEngine {
 
     final approvalCompleter = Completer<bool>();
     if (!waitForApproval) approvalCompleter.complete(true);
+    final completeAckCompleter = Completer<bool>();
     final completer = Completer<void>();
     var approved = !waitForApproval;
     var declined = false;
+    var peerCancelled = false;
     String? fatalError;
     var lastProgressMs = DateTime.now().millisecondsSinceEpoch;
     final sendSpeedSw = Stopwatch();
@@ -152,7 +198,7 @@ class MultiPathEngine {
           hedgedChunks: scheduler.hedgedCount,
           retriedChunks: scheduler.retriedCount,
           links: scheduler.metrics,
-          pairingPin: crypto?.pairingPin,
+          pairingPin: sessionCrypto?.pairingPin,
           error: error,
         ),
       );
@@ -168,9 +214,13 @@ class MultiPathEngine {
         counter: _nextCounter(link.id),
         isSender: true,
       );
-      final payload = crypto == null
+      final useRaw =
+          type == FrameType.hello ||
+          type == FrameType.pairOk ||
+          sessionCrypto == null;
+      final payload = useRaw
           ? plaintext
-          : await crypto.seal(
+          : await sessionCrypto!.seal(
               plaintext: plaintext,
               nonce: nonce,
               frameTypeCode: type.code,
@@ -180,8 +230,32 @@ class MultiPathEngine {
       );
     }
 
+    _controlSender = (type) async {
+      for (final l in _links.values) {
+        if (l.isConnected) {
+          try {
+            await sendEncrypted(l, type, Uint8List(0));
+            break;
+          } catch (_) {}
+        }
+      }
+      if (type == FrameType.cancel && !completer.isCompleted) {
+        completer.complete();
+      }
+    };
+    _onPausedChanged = () {
+      lastProgressMs = DateTime.now().millisecondsSinceEpoch;
+      emit(_paused ? TransferState.paused : TransferState.transferring);
+    };
+
     Future<void> pump() async {
-      if (_cancelled || !approved || declined || completer.isCompleted) return;
+      if (_cancelled || !approved || declined || peerCancelled || completer.isCompleted) {
+        return;
+      }
+      if (_paused) {
+        lastProgressMs = DateTime.now().millisecondsSinceEpoch;
+        return;
+      }
       final anyConnected = _links.values.any((l) => l.isConnected);
       if (!anyConnected) {
         fatalError = 'Connection lost (Wi-Fi dropped).';
@@ -246,9 +320,21 @@ class MultiPathEngine {
         _subs[link.id] = link.frames.listen(
           (frame) async {
             try {
-              final plain = crypto == null
+              if (frame.type == FrameType.pairOk && localKeyPair != null) {
+                final remoteMap =
+                    jsonDecode(utf8.decode(frame.payload)) as Map<String, dynamic>;
+                final pubBytes = base64Decode(remoteMap['pub'] as String);
+                sessionCrypto = await TransferCrypto.derive(
+                  localPair: localKeyPair,
+                  remotePublicKeyBytes: pubBytes,
+                );
+                _activePin = sessionCrypto!.pairingPin;
+                if (!handshakeDone.isCompleted) handshakeDone.complete();
+                return;
+              }
+              final plain = sessionCrypto == null
                   ? frame.payload
-                  : await crypto.open(
+                  : await sessionCrypto!.open(
                       ciphertextWithTag: frame.payload,
                       nonce: frame.nonce,
                       frameTypeCode: frame.type.code,
@@ -269,6 +355,37 @@ class MultiPathEngine {
                   approvalCompleter.complete(false);
                 }
                 if (!completer.isCompleted) completer.complete();
+              } else if (frame.type == FrameType.bitmask) {
+                // Reconcile already-verified chunks from receiver checkpoint.
+                final bm = ChunkBitmask.fromBase64(
+                  manifest.totalChunks,
+                  utf8.decode(plain),
+                );
+                for (var i = 0; i < manifest.totalChunks; i++) {
+                  if (bm.get(i)) scheduler.markAcked(i, link.id);
+                }
+                lastProgressMs = DateTime.now().millisecondsSinceEpoch;
+                await pump();
+              } else if (frame.type == FrameType.pause) {
+                _paused = true;
+                lastProgressMs = DateTime.now().millisecondsSinceEpoch;
+                emit(TransferState.paused);
+              } else if (frame.type == FrameType.resume) {
+                _paused = false;
+                lastProgressMs = DateTime.now().millisecondsSinceEpoch;
+                emit(TransferState.transferring);
+                await pump();
+              } else if (frame.type == FrameType.cancel) {
+                peerCancelled = true;
+                if (!approvalCompleter.isCompleted) {
+                  approvalCompleter.complete(false);
+                }
+                if (!completer.isCompleted) completer.complete();
+              } else if (frame.type == FrameType.completeAck) {
+                final (_, status) = ChunkCodec.decodeAck(plain);
+                if (!completeAckCompleter.isCompleted) {
+                  completeAckCompleter.complete(status == 0);
+                }
               } else if (frame.type == FrameType.ack) {
                 final (index, status) = ChunkCodec.decodeAck(plain);
                 if (status == 0) {
@@ -303,7 +420,24 @@ class MultiPathEngine {
         );
       }
 
-      // Exchange manifest on the primary active link.
+      // Perform ephemeral X25519 ECDH handshake before sending manifest.
+      if (localKeyPair != null) {
+        final pubBytes = await TransferCrypto.exportPublicKey(localKeyPair);
+        final hello = utf8.encode(
+          jsonEncode({
+            'v': TransferFrame.version,
+            'pub': base64Encode(pubBytes),
+            'name': senderName ?? 'Vaulty Sender',
+          }),
+        );
+        await sendEncrypted(links.first, FrameType.hello, Uint8List.fromList(hello));
+        await handshakeDone.future.timeout(
+          const Duration(seconds: 10),
+          onTimeout: () => throw StateError('Peer handshake timed out.'),
+        );
+      }
+
+      // Exchange manifest on the primary active link (encrypted when sessionCrypto active).
       final manifestBytes = Uint8List.fromList(
         utf8.encode(jsonEncode(manifest.toJson())),
       );
@@ -356,20 +490,29 @@ class MultiPathEngine {
       await pump();
       await completer.future;
 
-      for (final l in _links.values) {
-        if (l.isConnected) {
-          try {
-            await sendEncrypted(l, FrameType.done, Uint8List(0));
-            break;
-          } catch (_) {}
+      var finalAckOk = true;
+      if (!_cancelled && !peerCancelled && !declined && scheduler.isComplete) {
+        for (final l in _links.values) {
+          if (l.isConnected) {
+            try {
+              await sendEncrypted(l, FrameType.done, Uint8List(0));
+              break;
+            } catch (_) {}
+          }
+        }
+        if (manifest.totalChunks > 0) {
+          finalAckOk = await completeAckCompleter.future.timeout(
+            const Duration(seconds: 10),
+            onTimeout: () => true, // backward compatible with older receivers
+          );
         }
       }
 
-      final finalState = _cancelled
+      final finalState = (_cancelled || peerCancelled)
           ? TransferState.cancelled
           : declined
           ? TransferState.declined
-          : (fatalError != null || !scheduler.isComplete)
+          : (fatalError != null || !scheduler.isComplete || !finalAckOk)
           ? TransferState.failed
           : TransferState.completed;
       final finalSnap = TransferSnapshot(
@@ -385,12 +528,15 @@ class MultiPathEngine {
         hedgedChunks: scheduler.hedgedCount,
         retriedChunks: scheduler.retriedCount,
         links: scheduler.metrics,
-        pairingPin: crypto?.pairingPin,
-        error: fatalError,
+        pairingPin: sessionCrypto?.pairingPin,
+        error: fatalError ??
+            (!finalAckOk ? 'Receiver integrity verification failed.' : null),
       );
       onSnapshot?.call(finalSnap);
       return finalSnap;
     } finally {
+      _controlSender = null;
+      _onPausedChanged = null;
       _cleanupTimers();
       for (final sub in _subs.values) {
         await sub.cancel();
@@ -410,12 +556,16 @@ class MultiPathEngine {
     required Directory outputDir,
     required List<TransferLink> links,
     TransferCrypto? crypto,
+    bool enableEncryption = false,
     Future<bool> Function(TransferManifest manifest)? onApprovalRequest,
   }) async {
     if (links.isEmpty) {
       throw StateError('At least one active transfer link is required.');
     }
     _cancelled = false;
+    _paused = false;
+    var sessionCrypto = crypto;
+    _activePin = sessionCrypto?.pairingPin;
     await outputDir.create(recursive: true);
 
     TransferManifest? manifest;
@@ -426,6 +576,7 @@ class MultiPathEngine {
     final manifestReady = Completer<void>();
     final doneCompleter = Completer<void>();
     var declined = false;
+    var peerCancelled = false;
     var receivedBytes = 0;
     var lastRecvMs = DateTime.now().millisecondsSinceEpoch;
     String? recvError;
@@ -464,7 +615,7 @@ class MultiPathEngine {
           links: _links.values
               .map((l) => LinkMetrics(linkId: l.id, medium: l.medium))
               .toList(),
-          pairingPin: crypto?.pairingPin,
+          pairingPin: sessionCrypto?.pairingPin,
           error: error,
           outputPath: outputFile?.path,
         ),
@@ -481,9 +632,13 @@ class MultiPathEngine {
         counter: _nextCounter(link.id),
         isSender: false,
       );
-      final payload = crypto == null
+      final useRaw =
+          type == FrameType.hello ||
+          type == FrameType.pairOk ||
+          sessionCrypto == null;
+      final payload = useRaw
           ? plaintext
-          : await crypto.seal(
+          : await sessionCrypto!.seal(
               plaintext: plaintext,
               nonce: nonce,
               frameTypeCode: type.code,
@@ -493,14 +648,57 @@ class MultiPathEngine {
       );
     }
 
+    _controlSender = (type) async {
+      for (final l in _links.values) {
+        if (l.isConnected) {
+          try {
+            await sendEncrypted(l, type, Uint8List(0));
+            break;
+          } catch (_) {}
+        }
+      }
+      if (type == FrameType.cancel && !doneCompleter.isCompleted) {
+        doneCompleter.complete();
+      }
+    };
+    _onPausedChanged = () {
+      lastRecvMs = DateTime.now().millisecondsSinceEpoch;
+      emit(_paused ? TransferState.paused : TransferState.transferring);
+    };
+
     void subscribeLink(TransferLink link) {
       if (_links.containsKey(link.id)) return;
       _links[link.id] = link;
       _subs[link.id] = link.frames.listen((frame) async {
         try {
-          final plain = crypto == null
+          if (frame.type == FrameType.hello) {
+            final helloMap =
+                jsonDecode(utf8.decode(frame.payload)) as Map<String, dynamic>;
+            final remotePub = base64Decode(helloMap['pub'] as String);
+            final kp = await TransferCrypto.generateKeyPair();
+            sessionCrypto = await TransferCrypto.derive(
+              localPair: kp,
+              remotePublicKeyBytes: remotePub,
+            );
+            _activePin = sessionCrypto!.pairingPin;
+            final localPub = await TransferCrypto.exportPublicKey(kp);
+            await sendEncrypted(
+              link,
+              FrameType.pairOk,
+              Uint8List.fromList(
+                utf8.encode(
+                  jsonEncode({
+                    'v': TransferFrame.version,
+                    'pub': base64Encode(localPub),
+                  }),
+                ),
+              ),
+            );
+            return;
+          }
+          final plain = sessionCrypto == null
               ? frame.payload
-              : await crypto.open(
+              : await sessionCrypto!.open(
                   ciphertextWithTag: frame.payload,
                   nonce: frame.nonce,
                   frameTypeCode: frame.type.code,
@@ -508,6 +706,21 @@ class MultiPathEngine {
           // Reset stall watchdog on ANY received frame after approval.
           if (manifestReady.isCompleted) {
             lastRecvMs = DateTime.now().millisecondsSinceEpoch;
+          }
+          if (frame.type == FrameType.pause) {
+            _paused = true;
+            emit(TransferState.paused);
+            return;
+          } else if (frame.type == FrameType.resume) {
+            _paused = false;
+            lastRecvMs = DateTime.now().millisecondsSinceEpoch;
+            emit(TransferState.transferring);
+            return;
+          } else if (frame.type == FrameType.cancel) {
+            peerCancelled = true;
+            if (!manifestReady.isCompleted) manifestReady.complete();
+            if (!doneCompleter.isCompleted) doneCompleter.complete();
+            return;
           }
           if (frame.type == FrameType.manifest) {
             if (!manifestReady.isCompleted) {
@@ -529,18 +742,33 @@ class MultiPathEngine {
                 await sendEncrypted(link, FrameType.approve, Uint8List(0));
               }
 
-              outputFile = await SafeFilename.uniqueFile(
-                outputDir,
-                incoming.fileName,
+              // Check for a resumable checkpoint matching this file's name/size/chunkSize.
+              final safeCandidate = File(
+                '${outputDir.path}${Platform.pathSeparator}${SafeFilename.sanitize(incoming.fileName)}',
               );
-              checkpointFile = File('${outputFile!.path}.vaulty-xfer');
-              final restored = await ChunkDiskIO.loadCheckpoint(
-                checkpointFile!,
-              );
+              final resumeCheckpoint = File('${safeCandidate.path}.vaulty-xfer');
+              final restored = await ChunkDiskIO.loadCheckpoint(resumeCheckpoint);
               if (restored != null &&
-                  restored.$1.wholeFileSha256 == incoming.wholeFileSha256) {
+                  restored.$1.fileName == incoming.fileName &&
+                  restored.$1.sizeBytes == incoming.sizeBytes &&
+                  restored.$1.chunkSize == incoming.chunkSize) {
+                outputFile = safeCandidate;
+                checkpointFile = resumeCheckpoint;
                 bitmask = restored.$2;
+                // Send BITMASK back so sender skips already-verified chunks!
+                if (bitmask!.completedCount > 0) {
+                  await sendEncrypted(
+                    link,
+                    FrameType.bitmask,
+                    Uint8List.fromList(utf8.encode(bitmask!.toBase64())),
+                  );
+                }
               } else {
+                outputFile = await SafeFilename.uniqueFile(
+                  outputDir,
+                  incoming.fileName,
+                );
+                checkpointFile = File('${outputFile!.path}.vaulty-xfer');
                 bitmask = ChunkBitmask(incoming.totalChunks);
               }
               raf = await outputFile!.open(mode: FileMode.writeOnlyAppend);
@@ -652,10 +880,13 @@ class MultiPathEngine {
         subscribeLink(link);
       }
 
-      // Watchdog: abort cleanly if Wi-Fi drops or transfer stalls for >20s.
+      // Watchdog: abort cleanly if Wi-Fi drops or transfer stalls for >20s (frozen while paused).
       stallTimer = Timer.periodic(const Duration(seconds: 2), (_) {
         if (doneCompleter.isCompleted || !manifestReady.isCompleted) return;
-        if (declined || bitmask == null) return;
+        if (declined || _paused || peerCancelled || _cancelled || bitmask == null) {
+          lastRecvMs = DateTime.now().millisecondsSinceEpoch;
+          return;
+        }
         final idleMs = DateTime.now().millisecondsSinceEpoch - lastRecvMs;
         if (idleMs > 20000 && !bitmask!.isComplete) {
           recvError = 'Connection lost — no data received for 20s (check Wi-Fi).';
@@ -665,6 +896,28 @@ class MultiPathEngine {
 
       await doneCompleter.future;
       stallTimer.cancel();
+      if (_cancelled || peerCancelled) {
+        await raf?.flush();
+        await raf?.close();
+        raf = null;
+        final snap = TransferSnapshot(
+          state: TransferState.cancelled,
+          fileName: manifest?.fileName,
+          totalBytes: manifest?.sizeBytes ?? 0,
+          transferredBytes: (manifest == null || bitmask == null)
+              ? 0
+              : (bitmask!.completedCount * manifest!.chunkSize).clamp(
+                  0,
+                  manifest!.sizeBytes,
+                ),
+          completedChunks: bitmask?.completedCount ?? 0,
+          totalChunks: manifest?.totalChunks ?? 0,
+          pairingPin: sessionCrypto?.pairingPin,
+          error: 'Transfer cancelled.',
+        );
+        onSnapshot?.call(snap);
+        return snap;
+      }
       if (declined) {
         final snap = TransferSnapshot(
           state: TransferState.declined,
@@ -721,6 +974,19 @@ class MultiPathEngine {
           await checkpointFile!.delete();
         }
       }
+      // Send authenticated final completion acknowledgement to sender.
+      for (final l in _links.values) {
+        if (l.isConnected) {
+          try {
+            await sendEncrypted(
+              l,
+              FrameType.completeAck,
+              ChunkCodec.encodeAck(manifest!.totalChunks, status: valid ? 0 : 1),
+            );
+            break;
+          } catch (_) {}
+        }
+      }
       final result = TransferSnapshot(
         state: valid ? TransferState.completed : TransferState.failed,
         fileName: manifest!.fileName,
@@ -729,13 +995,15 @@ class MultiPathEngine {
         completedChunks: bitmask!.completedCount,
         totalChunks: manifest!.totalChunks,
         aggregateSpeedBps: peakBps,
-        pairingPin: crypto?.pairingPin,
+        pairingPin: sessionCrypto?.pairingPin,
         outputPath: outputFile!.path,
         error: valid ? null : 'File integrity verification failed.',
       );
       onSnapshot?.call(result);
       return result;
     } finally {
+      _controlSender = null;
+      _onPausedChanged = null;
       _receiverAttacher = null;
       _cleanupTimers();
       for (final sub in _subs.values) {

@@ -7,6 +7,7 @@ import '../../../core/utils/format.dart';
 import '../../../core/widgets/app_widgets.dart';
 import '../data/lan_discovery.dart';
 import '../data/usb_transport.dart';
+import '../domain/pairing_token.dart';
 import '../domain/transfer_models.dart';
 import '../engine/multipath_engine.dart';
 import '../engine/transfer_transport.dart';
@@ -23,9 +24,11 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
   final portCtrl = TextEditingController(
     text: '${LanDiscovery.defaultTransferPort}',
   );
+  final pairCtrl = TextEditingController();
   MultiPathEngine? _activeSendEngine;
   MultiPathEngine? _activeReceiveEngine;
   ServerSocket? _receiverServer;
+  PairingToken? _activePairingToken;
   bool receiving = false;
   bool scanning = false;
   double peakSpeedBps = 0;
@@ -65,6 +68,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     ref.read(lanDiscoveryProvider).stop();
     hostCtrl.dispose();
     portCtrl.dispose();
+    pairCtrl.dispose();
     super.dispose();
   }
 
@@ -184,6 +188,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     final pathsText = manifest.mediums.isNotEmpty
         ? manifest.mediums.join(' + ')
         : 'Wi-Fi LAN';
+    final pin = _activeReceiveEngine?.pairingPin;
 
     final decision = await showDialog<bool>(
       context: context,
@@ -212,6 +217,13 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
             _ApprovalRow(label: 'Paths', value: pathsText),
             const SizedBox(height: Space.xs),
             _ApprovalRow(label: 'Est. time', value: etaText),
+            if (pin != null) ...[
+              const SizedBox(height: Space.xs),
+              _ApprovalRow(
+                label: 'Security',
+                value: 'AES-256-GCM · PIN $pin',
+              ),
+            ],
           ],
         ),
         actions: [
@@ -302,6 +314,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
       final result = await sendEngine.sendFile(
         file: file,
         links: links,
+        enableEncryption: true,
         maxInFlightBytes: config.maxInFlightMb * 1024 * 1024,
         waitForApproval: true,
         senderName: _localDeviceName(),
@@ -331,6 +344,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     if (receiving) {
       _activeReceiveEngine?.cancel();
       _activeReceiveEngine = null;
+      _activePairingToken = null;
       await _receiverServer?.close();
       _receiverServer = null;
       discovery.stopReceivingBeacon();
@@ -345,6 +359,14 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
       );
       final config = ref.read(transferConfigProvider);
       final caps = await ref.read(localCapabilitiesProvider.future);
+      final primaryHost = caps.lanAddresses.isNotEmpty
+          ? caps.lanAddresses.first
+          : '127.0.0.1';
+      _activePairingToken = PairingToken.create(
+        host: primaryHost,
+        port: LanDiscovery.defaultTransferPort,
+        deviceName: _localDeviceName(),
+      );
       _receiverServer = server;
       await discovery.startReceivingBeacon(
         localId: ref.read(transferDeviceIdProvider),
@@ -397,6 +419,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
             .receiveFile(
               outputDir: outDir,
               links: [link],
+              enableEncryption: true,
               onApprovalRequest: _confirmIncomingFile,
             )
             .then((result) {
@@ -570,6 +593,19 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                   onPressed: _toggleReceive,
                 ),
               ),
+              if (receiving && _activePairingToken != null) ...[
+                const SizedBox(height: Space.sm),
+                AppButton(
+                  label: 'Copy secure pairing link',
+                  icon: AppIcons.share,
+                  secondary: true,
+                  onPressed: () {
+                    final uri = _activePairingToken!.toUriString();
+                    Clipboard.setData(ClipboardData(text: uri));
+                    notice(context, 'Pairing link copied (valid for 3 minutes)');
+                  },
+                ),
+              ],
             ],
           ),
         ),
@@ -660,22 +696,63 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                       style: context.mutedCaption,
                     ),
                   ],
+                  if (snap.pairingPin != null) ...[
+                    const SizedBox(height: Space.xs),
+                    Text(
+                      'Encrypted (AES-256-GCM) · Verify PIN ${snap.pairingPin}',
+                      style: context.type.labelSmall?.copyWith(
+                        color: context.tokens.mint,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
                   if (snap.error != null) ...[
                     const SizedBox(height: Space.xs),
                     Text(snap.error!, style: context.dangerLabel),
                   ],
                   if (snap.state == TransferState.preparing ||
                       snap.state == TransferState.waitingApproval ||
-                      snap.state == TransferState.transferring) ...[
+                      snap.state == TransferState.transferring ||
+                      snap.state == TransferState.paused) ...[
                     const SizedBox(height: Space.sm),
-                    AppButton(
-                      label: 'Cancel transfer',
-                      icon: AppIcons.close,
-                      secondary: true,
-                      onPressed: () {
-                        _activeSendEngine?.cancel();
-                        _activeReceiveEngine?.cancel();
-                      },
+                    Row(
+                      children: [
+                        if (snap.state == TransferState.transferring ||
+                            snap.state == TransferState.paused) ...[
+                          Expanded(
+                            child: AppButton(
+                              label: snap.state == TransferState.paused
+                                  ? 'Resume'
+                                  : 'Pause',
+                              icon: snap.state == TransferState.paused
+                                  ? AppIcons.check
+                                  : AppIcons.close,
+                              secondary: true,
+                              onPressed: () {
+                                if (snap.state == TransferState.paused) {
+                                  _activeSendEngine?.resume();
+                                  _activeReceiveEngine?.resume();
+                                } else {
+                                  _activeSendEngine?.pause();
+                                  _activeReceiveEngine?.pause();
+                                }
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: Space.xs),
+                        ],
+                        Expanded(
+                          child: AppButton(
+                            label: 'Cancel',
+                            icon: AppIcons.close,
+                            danger: true,
+                            onPressed: () {
+                              _activeSendEngine?.cancel();
+                              _activeReceiveEngine?.cancel();
+                            },
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ],
@@ -911,6 +988,12 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                   ),
                 ],
               ),
+              const SizedBox(height: Space.sm),
+              AppTextField(
+                label: 'Or paste pairing link (vaulty://ds1?...)',
+                hint: 'vaulty://ds1?v=1&sid=...',
+                controller: pairCtrl,
+              ),
               const SizedBox(height: Space.md),
               SizedBox(
                 height: Metrics.touch,
@@ -918,12 +1001,32 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                   label: 'Send file',
                   icon: AppIcons.share,
                   onPressed: () {
+                    final rawPair = pairCtrl.text.trim();
+                    if (rawPair.isNotEmpty) {
+                      final token = PairingToken.tryParse(rawPair);
+                      if (token == null) {
+                        notice(context, 'Invalid pairing link.');
+                        return;
+                      }
+                      if (token.isExpired) {
+                        notice(
+                          context,
+                          'Pairing link expired. Generate a fresh link on the receiver.',
+                        );
+                        return;
+                      }
+                      _sendFileTo(token.host, token.port);
+                      return;
+                    }
                     final host = hostCtrl.text.trim();
                     final port =
                         int.tryParse(portCtrl.text.trim()) ??
                         LanDiscovery.defaultTransferPort;
                     if (host.isEmpty) {
-                      notice(context, 'Enter a target IP address first.');
+                      notice(
+                        context,
+                        'Enter a target IP address or paste a pairing link.',
+                      );
                       return;
                     }
                     _sendFileTo(host, port);

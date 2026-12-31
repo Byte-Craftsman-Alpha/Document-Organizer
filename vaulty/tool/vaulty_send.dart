@@ -5,7 +5,7 @@ import 'package:vaulty/features/transfer/engine/multipath_engine.dart';
 import 'package:vaulty/features/transfer/engine/transfer_transport.dart';
 
 /// CLI sender using the exact same MultiPathEngine as the Flutter GUI.
-/// Usage: dart run tool/vaulty_send.dart <host> <file_path> [streams=4] [port=45789]
+/// Usage: dart run tool/vaulty_send.dart `host` `file_path` `[streams=4]` `[port=45789]`
 Future<void> main(List<String> args) async {
   if (args.length < 2) {
     stderr.writeln('Usage: dart run tool/vaulty_send.dart <host> <file_path> [streams] [port]');
@@ -39,14 +39,16 @@ Future<void> main(List<String> args) async {
     onSnapshot: (s) {
       final pct = (s.progress * 100).toStringAsFixed(0);
       final mbps = (s.aggregateSpeedBps / (1024 * 1024)).toStringAsFixed(2);
+      final pin = s.pairingPin != null ? ' PIN=${s.pairingPin}' : '';
       stdout.writeln(
-        '[${s.state.name}] $pct% (${s.completedChunks}/${s.totalChunks}) $mbps MB/s${s.error != null ? ' ERR=${s.error}' : ''}',
+        '[${s.state.name}] $pct% (${s.completedChunks}/${s.totalChunks}) $mbps MB/s$pin${s.error != null ? ' ERR=${s.error}' : ''}',
       );
     },
   );
   final result = await engine.sendFile(
     file: file,
     links: links,
+    enableEncryption: true,
     waitForApproval: true,
     senderName: '${Platform.localHostname} (Linux Desktop)',
     estimatedMaxMbps: 5.0,

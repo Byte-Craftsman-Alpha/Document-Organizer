@@ -43,7 +43,10 @@ enum FrameType {
   cancel(0x0A),
   done(0x0B),
   approve(0x0C),
-  decline(0x0D);
+  decline(0x0D),
+  pause(0x0E),
+  resume(0x0F),
+  completeAck(0x10);
 
   const FrameType(this.code);
   final int code;

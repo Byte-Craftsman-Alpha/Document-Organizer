@@ -76,7 +76,11 @@ Future<void> main(List<String> args) async {
     );
     activeEngine = engine;
     engine
-        .receiveFile(outputDir: outDir, links: [link])
+        .receiveFile(
+          outputDir: outDir,
+          links: [link],
+          enableEncryption: true,
+        )
         .whenComplete(() {
           if (identical(activeEngine, engine)) {
             activeEngine = null;

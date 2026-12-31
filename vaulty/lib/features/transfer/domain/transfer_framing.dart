@@ -14,7 +14,7 @@ class TransferFrame {
   static const magic1 = 0x54; // 'T'
   static const version = 0x01;
   static const headerSize = 20; // 2 + 1 + 1 + 4 + 12
-  static const maxPayloadSize = 12 * 1024 * 1024; // 12 MB ceiling for 8 MB chunks + header/tag
+  static const maxPayloadSize = 16 * 1024 * 1024 + 64 * 1024; // Aligned with DS1 Rust core
 
   final FrameType type;
   final Uint8List nonce; // 12 bytes

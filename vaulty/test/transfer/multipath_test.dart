@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vaulty/features/transfer/data/chunk_disk_io.dart';
 import 'package:vaulty/features/transfer/data/transfer_crypto.dart';
+import 'package:vaulty/features/transfer/domain/pairing_token.dart';
 import 'package:vaulty/features/transfer/domain/transfer_framing.dart';
 import 'package:vaulty/features/transfer/domain/transfer_models.dart';
 import 'package:vaulty/features/transfer/engine/dynamic_scheduler.dart';
@@ -383,5 +384,109 @@ void main() {
     } finally {
       await dir.delete(recursive: true);
     }
+  });
+
+  test('Auto HELLO/PAIR_OK X25519 handshake matches PIN and COMPLETE_ACK', () async {
+    final dir = await Directory.systemTemp.createTemp('vaulty-autoauth-');
+    try {
+      final rand = Random(123);
+      final payload = Uint8List.fromList(
+        List.generate(2 * 1024 * 1024 + 999, (_) => rand.nextInt(256)),
+      );
+      final srcFile = File('${dir.path}/secure.bin');
+      await srcFile.writeAsBytes(payload);
+      final expectedHash = ChunkDiskIO.sha256Hex(payload);
+
+      final outDir = Directory('${dir.path}/out');
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final serverLinks = <TransferLink>[];
+      final clientLinks = <TransferLink>[];
+      MultiPathEngine? recvEngine;
+      Future<TransferSnapshot>? recvFuture;
+
+      final acceptSub = server.listen((sock) {
+        final link = TcpTransferLink(
+          id: serverLinks.length + 1,
+          medium: TransferMedium.wifi,
+          socket: sock,
+        );
+        serverLinks.add(link);
+        if (recvEngine == null) {
+          recvEngine = MultiPathEngine();
+          recvFuture = recvEngine!.receiveFile(
+            outputDir: outDir,
+            links: [link],
+            enableEncryption: true,
+            onApprovalRequest: (_) async => true,
+          );
+        } else {
+          recvEngine!.attachReceiverLink(link);
+        }
+      });
+
+      for (var i = 1; i <= 4; i++) {
+        clientLinks.add(
+          await TcpTransferLink.connect(
+            id: i,
+            medium: TransferMedium.wifi,
+            host: '127.0.0.1',
+            port: server.port,
+          ),
+        );
+      }
+
+      final sendEngine = MultiPathEngine();
+      final sendSnap = await sendEngine.sendFile(
+        file: srcFile,
+        links: clientLinks,
+        enableEncryption: true,
+        waitForApproval: true,
+        senderName: 'Zorin-OS',
+      );
+      final recvSnap = await recvFuture!;
+
+      expect(sendSnap.state, TransferState.completed);
+      expect(recvSnap.state, TransferState.completed);
+      expect(sendSnap.pairingPin, isNotNull);
+      expect(sendSnap.pairingPin!.length, 6);
+      expect(sendSnap.pairingPin, recvSnap.pairingPin);
+      expect(
+        await ChunkDiskIO.verifyWholeFile(
+          File('${outDir.path}/secure.bin'),
+          expectedHash,
+        ),
+        isTrue,
+      );
+
+      for (final l in [...clientLinks, ...serverLinks]) {
+        await l.close();
+      }
+      await acceptSub.cancel();
+      await server.close();
+    } finally {
+      await dir.delete(recursive: true);
+    }
+  });
+
+  test('PairingToken round-trips and enforces expiration', () {
+    final token = PairingToken.create(
+      host: '192.168.31.138',
+      port: 45789,
+      deviceName: 'Zorin-OS',
+    );
+    expect(token.isExpired, isFalse);
+    final parsed = PairingToken.tryParse(token.toUriString());
+    expect(parsed, isNotNull);
+    expect(parsed!.host, '192.168.31.138');
+    expect(parsed.port, 45789);
+    expect(parsed.sessionId, token.sessionId);
+
+    final expired = PairingToken.create(
+      host: '192.168.31.138',
+      port: 45789,
+      ttl: const Duration(milliseconds: -1000),
+    );
+    expect(expired.isExpired, isTrue);
+    expect(PairingToken.tryParse('https://example.com'), isNull);
   });
 }
