@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../domain/capability_detector.dart';
+import 'local_ap_bridge.dart';
 
 /// Persists stable hardware capabilities (CPU cores, OS, arch, USB 3.0) so
 /// Direct Share opens instantaneously without re-probing every launch.
@@ -26,14 +27,18 @@ class CapabilityCache {
               map['os'] == Platform.operatingSystem &&
               now - savedAt < _ttlMs) {
             // Always refresh dynamic LAN/USB addresses while reusing static hardware profile.
-            final fresh = await CapabilityDetector.detect();
+            final fresh = await CapabilityDetector.detect(
+              androidHardware: await LocalApBridge.detectHardware(),
+            );
             return fresh;
           }
         }
       } catch (_) {}
     }
 
-    final detected = await CapabilityDetector.detect();
+    final detected = await CapabilityDetector.detect(
+      androidHardware: await LocalApBridge.detectHardware(),
+    );
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(

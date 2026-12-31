@@ -1,5 +1,4 @@
 import 'dart:io';
-import '../data/local_ap_bridge.dart';
 import 'transfer_models.dart';
 
 /// Detected hardware & transport capabilities used to auto-tune transfer speed.
@@ -58,7 +57,9 @@ class DeviceCapabilities {
 /// Inspects local hardware, OS interfaces, and USB link speed (when readable)
 /// to automatically select the fastest safe multi-path configuration.
 class CapabilityDetector {
-  static Future<DeviceCapabilities> detect() async {
+  static Future<DeviceCapabilities> detect({
+    Map<String, dynamic>? androidHardware,
+  }) async {
     final cores = Platform.numberOfProcessors.clamp(1, 32);
     final lan = <String>[];
     final usb = <String>[];
@@ -100,16 +101,14 @@ class CapabilityDetector {
     var wifiLinkMbps = 0;
     var wifiFreqMhz = 0;
 
-    if (Platform.isAndroid) {
-      final hw = await LocalApBridge.detectHardware();
-      if (hw != null) {
-        usbVersion = (hw['usbVersion'] as String?) ?? usbVersion;
-        final usbSpeed = (hw['usbSpeedMbps'] as int?) ?? 480;
-        hasUsb3 = usbSpeed >= 5000;
-        wifiStandard = (hw['wifiStandard'] as String?) ?? wifiStandard;
-        wifiLinkMbps = (hw['wifiLinkMbps'] as int?) ?? 0;
-        wifiFreqMhz = (hw['wifiFreqMhz'] as int?) ?? 0;
-      }
+    if (Platform.isAndroid && androidHardware != null) {
+      final hw = androidHardware;
+      usbVersion = (hw['usbVersion'] as String?) ?? usbVersion;
+      final usbSpeed = (hw['usbSpeedMbps'] as int?) ?? 480;
+      hasUsb3 = usbSpeed >= 5000;
+      wifiStandard = (hw['wifiStandard'] as String?) ?? wifiStandard;
+      wifiLinkMbps = (hw['wifiLinkMbps'] as int?) ?? 0;
+      wifiFreqMhz = (hw['wifiFreqMhz'] as int?) ?? 0;
     } else if (Platform.isLinux) {
       try {
         final usbDir = Directory('/sys/bus/usb/devices');
