@@ -80,6 +80,12 @@ Future<void> main(List<String> args) async {
           outputDir: outDir,
           links: [link],
           enableEncryption: true,
+          onApprovalRequest: (manifest) async {
+            stdout.writeln(
+              '\nAuto-accepting incoming file: ${manifest.fileName} (${manifest.sizeBytes} bytes) from ${manifest.senderName ?? 'peer'}',
+            );
+            return true;
+          },
         )
         .whenComplete(() {
           if (identical(activeEngine, engine)) {
