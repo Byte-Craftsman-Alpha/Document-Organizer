@@ -79,7 +79,10 @@ jobs:
           flutter pub get
       - name: Build Standalone Linux GUI App
         working-directory: vaulty
-        run: flutter build linux --release -t lib/main_desktop.dart
+        run: |
+          sed -i 's/target_compile_options(\${TARGET} PRIVATE -Werror)/target_compile_options(${TARGET} PRIVATE -Werror -Wno-deprecated-literal-operator)/g' linux/CMakeLists.txt
+          echo 'add_compile_options(-Wno-deprecated-literal-operator)' >> linux/CMakeLists.txt
+          flutter build linux --release -t lib/main_desktop.dart
       - name: Package Single-File AppImage
         run: |
           mkdir -p out/linux AppDir/usr/bin AppDir/usr/share/icons/hicolor/256x256/apps
@@ -137,7 +140,9 @@ jobs:
       - name: Build Standalone Windows GUI App
         working-directory: vaulty
         shell: bash
-        run: flutter build windows --release -t lib/main_desktop.dart
+        run: |
+          sed -i '1a add_compile_definitions(_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)' windows/CMakeLists.txt
+          flutter build windows --release -t lib/main_desktop.dart
       - name: Package Single-File Windows Installer EXE (Inno Setup)
         shell: bash
         run: |
