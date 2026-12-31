@@ -216,10 +216,17 @@ class DirectShareFfi {
     if (fn != null) {
       return fn(fileBytes, availableRamMb, estThroughputMbps, activeTransports);
     }
-    if (fileBytes <= 4 * 1024 * 1024) return 256 * 1024;
-    if (fileBytes <= 64 * 1024 * 1024) return 1024 * 1024;
-    if (fileBytes <= 256 * 1024 * 1024) return 4 * 1024 * 1024;
-    return 8 * 1024 * 1024;
+    int base;
+    if (fileBytes <= 4 * 1024 * 1024) {
+      base = 256 * 1024;
+    } else if (fileBytes <= 64 * 1024 * 1024) {
+      base = 1024 * 1024;
+    } else if (fileBytes <= 256 * 1024 * 1024) {
+      base = 4 * 1024 * 1024;
+    } else {
+      base = 8 * 1024 * 1024;
+    }
+    return availableRamMb < 1024 && base > 1024 * 1024 ? 1024 * 1024 : base;
   }
 
   /// Compression selector backed by Rust `direct_share_core`:
