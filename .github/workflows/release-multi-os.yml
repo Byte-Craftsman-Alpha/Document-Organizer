@@ -57,7 +57,7 @@ jobs:
           path: out/android/*
 
   linux:
-    name: Build Linux (Receiver CLI + Desktop Prep)
+    name: Build Linux (Standalone GUI AppImage + CLI Receiver)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -66,22 +66,59 @@ jobs:
           channel: 'stable'
           flutter-version: '3.44.1'
           cache: true
-      - name: Install Dependencies
-        working-directory: vaulty
-        run: flutter pub get
-      - name: Compile Standalone Linux Receiver Binary
+      - name: Install Linux Desktop Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libsecret-1-dev libjsoncpp-dev file
+      - name: Enable Linux Desktop & Install Dependencies
         working-directory: vaulty
         run: |
-          mkdir -p ../out/linux
-          dart compile exe tool/vaulty_receiver.dart -o ../out/linux/vaulty-receiver-linux-x64
-          cd ../out/linux && sha256sum vaulty-receiver-linux-x64 > vaulty-receiver-linux-x64.sha256
+          flutter config --enable-linux-desktop
+          flutter create --platforms=linux .
+          rm -f test/widget_test.dart
+          flutter pub get
+      - name: Build Standalone Linux GUI App
+        working-directory: vaulty
+        run: flutter build linux --release -t lib/main_desktop.dart
+      - name: Package Single-File AppImage
+        run: |
+          mkdir -p out/linux AppDir/usr/bin AppDir/usr/share/icons/hicolor/256x256/apps
+          cp -r vaulty/build/linux/x64/release/bundle/* AppDir/usr/bin/
+          cp docs/assets/vaulty_icon.png AppDir/vaulty.png
+          cp docs/assets/vaulty_icon.png AppDir/usr/share/icons/hicolor/256x256/apps/vaulty.png
+          cat << 'EOF' > AppDir/vaulty.desktop
+          [Desktop Entry]
+          Type=Application
+          Name=Vaulty Desktop
+          Comment=Multi-Path Direct File Share & Personal Document Vault
+          Exec=vaulty
+          Icon=vaulty
+          Categories=Utility;Network;
+          Terminal=false
+          EOF
+          cat << 'EOF' > AppDir/AppRun
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          export LD_LIBRARY_PATH="$HERE/usr/bin/lib:$LD_LIBRARY_PATH"
+          exec "$HERE/usr/bin/vaulty" "$@"
+          EOF
+          chmod +x AppDir/AppRun
+          curl -fsSL -o appimagetool.AppImage "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x appimagetool.AppImage
+          ARCH=x86_64 ./appimagetool.AppImage --appimage-extract-and-run AppDir out/linux/Vaulty-Desktop-linux-x64.AppImage
+          chmod +x out/linux/Vaulty-Desktop-linux-x64.AppImage
+          # Also include standalone CLI receiver binary
+          cd vaulty && dart compile exe tool/vaulty_receiver.dart -o ../out/linux/vaulty-receiver-linux-x64
+          cd ../out/linux
+          sha256sum Vaulty-Desktop-linux-x64.AppImage > Vaulty-Desktop-linux-x64.AppImage.sha256
+          sha256sum vaulty-receiver-linux-x64 > vaulty-receiver-linux-x64.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: vaulty-linux
           path: out/linux/*
 
   windows:
-    name: Build Windows (Receiver CLI)
+    name: Build Windows (Standalone GUI Setup EXE + CLI Receiver)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -90,16 +127,49 @@ jobs:
           channel: 'stable'
           flutter-version: '3.44.1'
           cache: true
-      - name: Install Dependencies
-        working-directory: vaulty
-        run: flutter pub get
-      - name: Compile Standalone Windows Receiver Binary
+      - name: Enable Windows Desktop & Install Dependencies
         working-directory: vaulty
         shell: bash
         run: |
-          mkdir -p ../out/windows
-          dart compile exe tool/vaulty_receiver.dart -o ../out/windows/vaulty-receiver-windows-x64.exe
-          cd ../out/windows && sha256sum vaulty-receiver-windows-x64.exe > vaulty-receiver-windows-x64.exe.sha256
+          flutter config --enable-windows-desktop
+          cp -r desktop_templates/windows ./windows
+          flutter pub get
+      - name: Build Standalone Windows GUI App
+        working-directory: vaulty
+        shell: bash
+        run: flutter build windows --release -t lib/main_desktop.dart
+      - name: Package Single-File Windows Installer EXE (Inno Setup)
+        shell: bash
+        run: |
+          mkdir -p out/windows
+          cat << 'EOF' > vaulty_setup.iss
+          [Setup]
+          AppName=Vaulty Desktop
+          AppVersion=0.4.0
+          DefaultDirName={autopf}\Vaulty Desktop
+          DefaultGroupName=Vaulty Desktop
+          OutputDir=out\windows
+          OutputBaseFilename=Vaulty-Desktop-windows-x64-Setup
+          Compression=lzma2/max
+          SolidCompression=yes
+          PrivilegesRequired=lowest
+
+          [Files]
+          Source: "vaulty\build\windows\x64\runner\Release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Icons]
+          Name: "{group}\Vaulty Desktop"; Filename: "{app}\vaulty.exe"
+          Name: "{autodesktop}\Vaulty Desktop"; Filename: "{app}\vaulty.exe"
+
+          [Run]
+          Filename: "{app}\vaulty.exe"; Description: "Launch Vaulty Desktop"; Flags: nowait postinstall skipifsilent
+          EOF
+          "C:/Program Files (x86)/Inno Setup 6/ISCC.exe" vaulty_setup.iss
+          # Also include standalone CLI receiver binary
+          cd vaulty && dart compile exe tool/vaulty_receiver.dart -o ../out/windows/vaulty-receiver-windows-x64.exe
+          cd ../out/windows
+          sha256sum Vaulty-Desktop-windows-x64-Setup.exe > Vaulty-Desktop-windows-x64-Setup.exe.sha256
+          sha256sum vaulty-receiver-windows-x64.exe > vaulty-receiver-windows-x64.exe.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: vaulty-windows
@@ -125,18 +195,19 @@ jobs:
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name == 'main' && format('v0.4.0-multi.{0}', github.run_number) || github.ref_name }}
-          name: Vaulty Multi-OS (${{ github.ref_name }})
+          tag_name: ${{ github.ref_name == 'main' && format('v0.4.0-desktop.{0}', github.run_number) || github.ref_name }}
+          name: Vaulty Multi-OS Desktop & Android (${{ github.ref_name }})
           body: |
-            ## Vaulty Multi-OS Release
+            ## Vaulty Multi-OS Release (Android + Linux GUI + Windows GUI)
 
-            Includes builds for **Android**, **Linux**, and **Windows**:
-            - `Vaulty-android-arm64.apk` — R8-shrunk, obfuscated release APK
-            - `vaulty-receiver-linux-x64` — Standalone Linux multi-path file receiver
-            - `vaulty-receiver-windows-x64.exe` — Standalone Windows multi-path file receiver
-            - `Vaulty-source.zip` — Complete source archive
+            All standalone apps bundle every required runtime & library — **no IDE, compiler, or SDK installation required**:
+            - **`Vaulty-android-arm64.apk`** — R8-shrunk, obfuscated Android release APK (`apksigner` verified)
+            - **`Vaulty-Desktop-linux-x64.AppImage`** — Single-file portable Linux GUI app (`chmod +x` and run!)
+            - **`Vaulty-Desktop-windows-x64-Setup.exe`** — Single-file Windows GUI installer
+            - **`vaulty-receiver-linux-x64`** / **`vaulty-receiver-windows-x64.exe`** — Lightweight headless CLI receivers
+            - **`Vaulty-source.zip`** — Complete source archive
 
-            See [`docs/USAGE_AND_SHARING_GUIDE.md`](docs/USAGE_AND_SHARING_GUIDE.md) for setup, cross-OS Wi-Fi + USB sharing, and troubleshooting.
+            See [`docs/USAGE_AND_SHARING_GUIDE.md`](docs/USAGE_AND_SHARING_GUIDE.md) for step-by-step usage and maximum-speed multi-channel sharing.
           files: dist/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
