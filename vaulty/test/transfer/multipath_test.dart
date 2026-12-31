@@ -572,4 +572,38 @@ void main() {
       await dir.delete(recursive: true);
     }
   });
+
+  test('DynamicScheduler avoids duplicate rescue storm while ACKs are flowing', () {
+    final base = DateTime(2026, 12, 31, 15, 0, 0);
+    final scheduler = DynamicScheduler(
+      totalChunks: 2,
+      chunkLength: (_) => 1024 * 1024,
+      maxInFlightBytes: 2 * 1024 * 1024,
+    );
+    scheduler.registerLink(
+      const LinkMetrics(
+        linkId: 1,
+        medium: TransferMedium.wifi,
+        speedBps: 2 * 1024 * 1024,
+        rttMs: 25,
+      ),
+    );
+    final initial = scheduler.pollDispatches(now: base);
+    expect(initial.length, 2);
+
+    // Chunk 0 ACKed 500 ms before t=7s -> global idle is only 500 ms -> NO duplicate rescue!
+    scheduler.markAcked(0, 1, now: base.add(const Duration(milliseconds: 6500)));
+    final whileFlowing = scheduler.pollDispatches(
+      now: base.add(const Duration(seconds: 7)),
+    );
+    expect(whileFlowing.where((d) => d.isHedge), isEmpty);
+
+    // Now simulate true silence (>6s chunk age AND >3s global idle) -> rescues chunk 1 ONCE!
+    final whenStalled = scheduler.pollDispatches(
+      now: base.add(const Duration(seconds: 10)),
+    );
+    expect(whenStalled.length, 1);
+    expect(whenStalled.first.chunkIndex, 1);
+    expect(whenStalled.first.isHedge, isTrue);
+  });
 }

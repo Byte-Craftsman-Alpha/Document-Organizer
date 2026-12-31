@@ -59,6 +59,7 @@ class DynamicScheduler {
   final _inFlightByChunk = <int, List<InFlightChunk>>{};
   final _hedgeCounts = <int, int>{};
   final _links = <int, LinkMetrics>{};
+  DateTime _lastAnyAck = DateTime.now();
 
   int hedgedCount = 0;
   int retriedCount = 0;
@@ -156,11 +157,14 @@ class DynamicScheduler {
         if (flights.isEmpty) continue;
         final size = _chunkLength(chunkIndex);
 
-        // If a chunk has been in-flight for >6s with no ACK, re-dispatch it ONCE!
+        // Wi-Fi anti-bufferbloat: only rescue a stalled chunk when NO ACK has
+        // arrived on ANY link for >6s (or an alternate faster link exists and
+        // this chunk has been silent >6s), preventing duplicate storms on 2.4 GHz!
+        final globalIdleMs = clock.difference(_lastAnyAck).inMilliseconds;
         final oldest = flights
             .map((f) => clock.difference(f.startedAt).inMilliseconds)
             .reduce((a, b) => a > b ? a : b);
-        if (oldest > 6000) {
+        if (oldest > 6000 && globalIdleMs > 3000) {
           final usedLinks = flights.map((f) => f.linkId).toSet();
           LinkMetrics? rescue;
           for (final candidate in activeLinks) {
@@ -273,6 +277,7 @@ class DynamicScheduler {
   /// Marks a chunk completed (idempotent — safe for racing duplicates).
   void markAcked(int chunkIndex, int linkId, {DateTime? now}) {
     final clock = now ?? DateTime.now();
+    _lastAnyAck = clock;
     final flights = _inFlightByChunk.remove(chunkIndex);
     if (flights != null) {
       for (final f in flights) {

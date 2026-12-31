@@ -23,17 +23,18 @@ Future<void> main(List<String> args) async {
   final size = await file.length();
   stdout.writeln('Sending ${file.path} ($size bytes) to $host:$port over $streams stream(s)...');
 
-  final links = <TransferLink>[];
-  for (var i = 1; i <= streams; i++) {
-    links.add(
-      await TcpTransferLink.connect(
-        id: i,
+  // Connect all parallel streams concurrently for faster session setup.
+  final links = await Future.wait(
+    List.generate(
+      streams,
+      (idx) => TcpTransferLink.connect(
+        id: idx + 1,
         medium: host == '127.0.0.1' ? TransferMedium.usb : TransferMedium.wifi,
         host: host,
         port: port,
       ),
-    );
-  }
+    ),
+  );
 
   final sw = Stopwatch()..start();
   final engine = MultiPathEngine(
