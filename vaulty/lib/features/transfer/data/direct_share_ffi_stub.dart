@@ -8,6 +8,7 @@ class DirectShareFfi {
 
   bool get isNativeLoaded => false;
   bool get isChunkerLoaded => false;
+  bool get hasLz4 => false;
   bool get isFullyAccelerated => false;
 
   int protocolVersion() => 1;
@@ -35,8 +36,19 @@ class DirectShareFfi {
     required String fileName,
     int logicalCores = 4,
     double estThroughputMbps = 25.0,
-  }) => 1;
+  }) => estThroughputMbps >= 220.0 ? 0 : (estThroughputMbps >= 25.0 ? 1 : 2);
 
+  bool? tryIsCompressibleSample(Uint8List data) => null;
+  (String hash16, Uint8List? lz4Bytes)? tryHashAndLz4Compress(
+    Uint8List data, {
+    required bool tryCompress,
+  }) => null;
+  (Uint8List bytes, String hash16)? tryLz4DecompressAndHash(
+    Uint8List compressed,
+    int expectedLen,
+  ) => null;
+  Uint8List? tryLz4Compress(Uint8List data) => null;
+  Uint8List? tryLz4Decompress(Uint8List compressed, int expectedLen) => null;
   String? tryFastChunkHashHex(Uint8List data) => null;
   int? tryFnv64(Uint8List data) => null;
   bool? tryVerifyFnv64(Uint8List data, int expectedHash) => null;

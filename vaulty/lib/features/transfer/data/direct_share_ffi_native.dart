@@ -33,6 +33,70 @@ typedef _DsSelectCompressionDart = int Function(
   double estThroughputMbps,
 );
 
+typedef _DsIsCompressibleNative = ffi.Int32 Function(
+  ffi.Pointer<ffi.Uint8> ptr,
+  ffi.Size len,
+);
+typedef _DsIsCompressibleDart = int Function(ffi.Pointer<ffi.Uint8> ptr, int len);
+
+typedef _DsLz4CompressNative = ffi.Int64 Function(
+  ffi.Pointer<ffi.Uint8> inPtr,
+  ffi.Size inLen,
+  ffi.Pointer<ffi.Uint8> outPtr,
+  ffi.Size outCap,
+);
+typedef _DsLz4CompressDart = int Function(
+  ffi.Pointer<ffi.Uint8> inPtr,
+  int inLen,
+  ffi.Pointer<ffi.Uint8> outPtr,
+  int outCap,
+);
+
+typedef _DsLz4DecompressNative = ffi.Int64 Function(
+  ffi.Pointer<ffi.Uint8> inPtr,
+  ffi.Size inLen,
+  ffi.Pointer<ffi.Uint8> outPtr,
+  ffi.Size expectedLen,
+);
+typedef _DsLz4DecompressDart = int Function(
+  ffi.Pointer<ffi.Uint8> inPtr,
+  int inLen,
+  ffi.Pointer<ffi.Uint8> outPtr,
+  int expectedLen,
+);
+
+typedef _DsHashAndLz4CompressNative = ffi.Int64 Function(
+  ffi.Pointer<ffi.Uint8> inPtr,
+  ffi.Size inLen,
+  ffi.Int32 tryCompress,
+  ffi.Pointer<ffi.Uint8> outPtr,
+  ffi.Size outCap,
+  ffi.Pointer<ffi.Uint64> outHash,
+);
+typedef _DsHashAndLz4CompressDart = int Function(
+  ffi.Pointer<ffi.Uint8> inPtr,
+  int inLen,
+  int tryCompress,
+  ffi.Pointer<ffi.Uint8> outPtr,
+  int outCap,
+  ffi.Pointer<ffi.Uint64> outHash,
+);
+
+typedef _DsLz4DecompressAndHashNative = ffi.Int64 Function(
+  ffi.Pointer<ffi.Uint8> inPtr,
+  ffi.Size inLen,
+  ffi.Pointer<ffi.Uint8> outPtr,
+  ffi.Size expectedLen,
+  ffi.Pointer<ffi.Uint64> outHash,
+);
+typedef _DsLz4DecompressAndHashDart = int Function(
+  ffi.Pointer<ffi.Uint8> inPtr,
+  int inLen,
+  ffi.Pointer<ffi.Uint8> outPtr,
+  int expectedLen,
+  ffi.Pointer<ffi.Uint64> outHash,
+);
+
 typedef _VaultyBufHashNative = ffi.Uint64 Function(
   ffi.Pointer<ffi.Uint8> ptr,
   ffi.Size len,
@@ -78,12 +142,10 @@ typedef _VaultyReconstructChunkDart = int Function(
 
 /// Pure-Dart `dart:ffi` bridge (CLI AOT & Flutter safe — zero Flutter imports)
 /// to Vaulty's compiled Rust background libraries:
-/// - `direct_share_core` (`ds_protocol_version`, `ds_adaptive_chunk_size`, `ds_select_compression`, `ds_chunk_fnv64`)
-/// - `vaulty_rust_chunker` (`vaulty_fast_chunk_hash`, `vaulty_fnv64`, `vaulty_verify_chunk_fnv64`, `vaulty_hash_file_chunks`, `vaulty_reconstruct_chunk`)
+/// - `direct_share_core` (protocol, adaptive chunking, entropy probe, pure-Rust LZ4 codec, fused hash+compress/decompress)
+/// - `vaulty_rust_chunker` (wire-compatible fast hash, FNV-1a 64-bit, streaming file chunker, zero-copy reconstruction)
 ///
-/// Automatically activates whenever the `.so` / `.dll` libraries are bundled
-/// beside the app executable (or in `native/linux` / `native/windows`), and
-/// gracefully falls back to pure Dart otherwise.
+/// Reuses isolate-local native scratch buffers to eliminate per-chunk `malloc`/`free` overhead.
 class DirectShareFfi {
   DirectShareFfi._(this._coreLib, this._chunkerLib)
     : _protocolVersion = _coreLib?.providesSymbol('ds_protocol_version') == true
@@ -99,6 +161,31 @@ class DirectShareFfi {
       _selectCompression = _coreLib?.providesSymbol('ds_select_compression') == true
           ? _coreLib!.lookupFunction<_DsSelectCompressionNative, _DsSelectCompressionDart>(
               'ds_select_compression',
+            )
+          : null,
+      _isCompressible = _coreLib?.providesSymbol('ds_is_compressible_sample') == true
+          ? _coreLib!.lookupFunction<_DsIsCompressibleNative, _DsIsCompressibleDart>(
+              'ds_is_compressible_sample',
+            )
+          : null,
+      _lz4Compress = _coreLib?.providesSymbol('ds_lz4_compress') == true
+          ? _coreLib!.lookupFunction<_DsLz4CompressNative, _DsLz4CompressDart>(
+              'ds_lz4_compress',
+            )
+          : null,
+      _lz4Decompress = _coreLib?.providesSymbol('ds_lz4_decompress') == true
+          ? _coreLib!.lookupFunction<_DsLz4DecompressNative, _DsLz4DecompressDart>(
+              'ds_lz4_decompress',
+            )
+          : null,
+      _hashAndLz4Compress = _coreLib?.providesSymbol('ds_hash_and_lz4_compress') == true
+          ? _coreLib!.lookupFunction<_DsHashAndLz4CompressNative, _DsHashAndLz4CompressDart>(
+              'ds_hash_and_lz4_compress',
+            )
+          : null,
+      _lz4DecompressAndHash = _coreLib?.providesSymbol('ds_lz4_decompress_and_hash') == true
+          ? _coreLib!.lookupFunction<_DsLz4DecompressAndHashNative, _DsLz4DecompressAndHashDart>(
+              'ds_lz4_decompress_and_hash',
             )
           : null,
       _coreFnv64 = _coreLib?.providesSymbol('ds_chunk_fnv64') == true
@@ -138,6 +225,11 @@ class DirectShareFfi {
   final _DsProtocolVersionDart? _protocolVersion;
   final _DsAdaptiveChunkSizeDart? _adaptiveChunkSize;
   final _DsSelectCompressionDart? _selectCompression;
+  final _DsIsCompressibleDart? _isCompressible;
+  final _DsLz4CompressDart? _lz4Compress;
+  final _DsLz4DecompressDart? _lz4Decompress;
+  final _DsHashAndLz4CompressDart? _hashAndLz4Compress;
+  final _DsLz4DecompressAndHashDart? _lz4DecompressAndHash;
   final _VaultyBufHashDart? _coreFnv64;
 
   final _VaultyBufHashDart? _fastChunkHash;
@@ -146,17 +238,46 @@ class DirectShareFfi {
   final _VaultyHashFileChunksDart? _hashFileChunks;
   final _VaultyReconstructChunkDart? _reconstructChunk;
 
+  // Reusable native scratch buffers (Dart isolates are single-threaded, so zero locking).
+  ffi.Pointer<ffi.Uint8> _inBuf = ffi.nullptr;
+  int _inCap = 0;
+  ffi.Pointer<ffi.Uint8> _outBuf = ffi.nullptr;
+  int _outCap = 0;
+  final ffi.Pointer<ffi.Uint64> _hashOut = malloc.allocate<ffi.Uint64>(
+    ffi.sizeOf<ffi.Uint64>(),
+  );
+
+  ffi.Pointer<ffi.Uint8> _ensureIn(int need) {
+    if (_inCap < need) {
+      if (_inBuf != ffi.nullptr) malloc.free(_inBuf);
+      _inCap = need < 256 * 1024 ? 256 * 1024 : need;
+      _inBuf = malloc.allocate<ffi.Uint8>(_inCap);
+    }
+    return _inBuf;
+  }
+
+  ffi.Pointer<ffi.Uint8> _ensureOut(int need) {
+    if (_outCap < need) {
+      if (_outBuf != ffi.nullptr) malloc.free(_outBuf);
+      _outCap = need < 256 * 1024 ? 256 * 1024 : need;
+      _outBuf = malloc.allocate<ffi.Uint8>(_outCap);
+    }
+    return _outBuf;
+  }
+
+  static String _formatPackedHash(int packed) {
+    final h1 = (packed >>> 32) & 0xFFFFFFFF;
+    final h2 = packed & 0xFFFFFFFF;
+    return '${h1.toRadixString(16).padLeft(8, '0')}${h2.toRadixString(16).padLeft(8, '0')}';
+  }
+
   static DirectShareFfi? _instance;
 
   static DirectShareFfi get instance => _instance ??= _load();
 
-  /// True when `direct_share_core` native Rust library is loaded.
   bool get isNativeLoaded => _coreLib != null;
-
-  /// True when `vaulty_rust_chunker` native Rust library is loaded.
   bool get isChunkerLoaded => _chunkerLib != null;
-
-  /// True when both Rust background libraries are active.
+  bool get hasLz4 => _hashAndLz4Compress != null && _lz4DecompressAndHash != null;
   bool get isFullyAccelerated => isNativeLoaded && isChunkerLoaded;
 
   static List<String> _candidates(String baseName) {
@@ -202,10 +323,8 @@ class DirectShareFfi {
     return DirectShareFfi._(core, chunker);
   }
 
-  /// DS1 protocol version reported by Rust core (or `1` in Dart fallback).
   int protocolVersion() => _protocolVersion?.call() ?? 1;
 
-  /// Adaptive chunk size calculator backed by Rust `direct_share_core`.
   int adaptiveChunkSize({
     required int fileBytes,
     int availableRamMb = 1024,
@@ -230,7 +349,7 @@ class DirectShareFfi {
   }
 
   /// Compression selector backed by Rust `direct_share_core`:
-  /// returns `0 = None`, `1 = Lz4/Fast`, `2 = Zstd/Max`.
+  /// returns `0 = None`, `1 = Lz4`, `2 = Zstd/Zlib`.
   int selectCompressionMode({
     required String fileName,
     int logicalCores = 4,
@@ -239,68 +358,120 @@ class DirectShareFfi {
     final fn = _selectCompression;
     if (fn != null) {
       final bytes = utf8.encode(fileName);
-      final ptr = malloc.allocate<ffi.Uint8>(bytes.length);
-      try {
-        ptr.asTypedList(bytes.length).setAll(0, bytes);
-        return fn(ptr, bytes.length, logicalCores, estThroughputMbps);
-      } finally {
-        malloc.free(ptr);
-      }
+    if (bytes.isEmpty) return 0;
+    final ptr = _ensureIn(bytes.length);
+    ptr.asTypedList(bytes.length).setRange(0, bytes.length, bytes);
+    return fn(ptr, bytes.length, logicalCores, estThroughputMbps);
     }
-    return 1;
+    return estThroughputMbps >= 220.0 ? 0 : (estThroughputMbps >= 25.0 ? 1 : 2);
   }
 
-  /// Computes Vaulty's exact wire-compatible 64-bit fast chunk hash (16 hex chars)
-  /// using native Rust `vaulty_fast_chunk_hash` when loaded; returns `null` if unavailable.
+  /// Fast sampled entropy compressibility probe (~2-5 us in Rust).
+  bool? tryIsCompressibleSample(Uint8List data) {
+    final fn = _isCompressible;
+    if (fn == null) return null;
+    if (data.length < 256) return false;
+    final ptr = _ensureIn(data.length);
+    ptr.asTypedList(data.length).setRange(0, data.length, data);
+    return fn(ptr, data.length) == 1;
+  }
+
+  /// Single-crossing Rust fast hash + entropy probe + LZ4 block compression.
+  /// Returns `(hash16Hex, compressedBytesOrNull)` — `compressedBytesOrNull` is `null`
+  /// when raw bytes should be sent (high entropy, skipped, or <6% savings).
+  (String hash16, Uint8List? lz4Bytes)? tryHashAndLz4Compress(
+    Uint8List data, {
+    required bool tryCompress,
+  }) {
+    final fn = _hashAndLz4Compress;
+    if (fn == null) return null;
+    if (data.isEmpty) {
+      return ('811c9dc5cbf29ce4', null);
+    }
+    final inPtr = _ensureIn(data.length);
+    inPtr.asTypedList(data.length).setRange(0, data.length, data);
+    final outPtr = tryCompress ? _ensureOut(data.length) : ffi.nullptr;
+    final outLen = fn(
+      inPtr,
+      data.length,
+      tryCompress ? 1 : 0,
+      outPtr,
+      tryCompress ? data.length : 0,
+      _hashOut,
+    );
+    if (outLen < 0) return null;
+    final hash16 = _formatPackedHash(_hashOut.value);
+    if (outLen == 0) return (hash16, null);
+    return (hash16, Uint8List.fromList(outPtr.asTypedList(outLen)));
+  }
+
+  /// Single-crossing Rust LZ4 block decompression + wire-compatible fast hash verification.
+  (Uint8List bytes, String hash16)? tryLz4DecompressAndHash(
+    Uint8List compressed,
+    int expectedLen,
+  ) {
+    final fn = _lz4DecompressAndHash;
+    if (fn == null || expectedLen <= 0) return null;
+    final inPtr = _ensureIn(compressed.length);
+    inPtr.asTypedList(compressed.length).setRange(0, compressed.length, compressed);
+    final outPtr = _ensureOut(expectedLen);
+    final n = fn(inPtr, compressed.length, outPtr, expectedLen, _hashOut);
+    if (n != expectedLen) return null;
+    return (
+      Uint8List.fromList(outPtr.asTypedList(expectedLen)),
+      _formatPackedHash(_hashOut.value),
+    );
+  }
+
+  Uint8List? tryLz4Compress(Uint8List data) {
+    final fn = _lz4Compress;
+    if (fn == null || data.isEmpty) return null;
+    final inPtr = _ensureIn(data.length);
+    inPtr.asTypedList(data.length).setRange(0, data.length, data);
+    final outPtr = _ensureOut(data.length);
+    final n = fn(inPtr, data.length, outPtr, data.length);
+    if (n <= 0) return null;
+    return Uint8List.fromList(outPtr.asTypedList(n));
+  }
+
+  Uint8List? tryLz4Decompress(Uint8List compressed, int expectedLen) {
+    final fn = _lz4Decompress;
+    if (fn == null || expectedLen <= 0) return null;
+    final inPtr = _ensureIn(compressed.length);
+    inPtr.asTypedList(compressed.length).setRange(0, compressed.length, compressed);
+    final outPtr = _ensureOut(expectedLen);
+    final n = fn(inPtr, compressed.length, outPtr, expectedLen);
+    if (n != expectedLen) return null;
+    return Uint8List.fromList(outPtr.asTypedList(expectedLen));
+  }
+
   String? tryFastChunkHashHex(Uint8List data) {
     final fn = _fastChunkHash;
     if (fn == null) return null;
-    if (data.isEmpty) {
-      return '811c9dc5cbf29ce4';
-    }
-    final ptr = malloc.allocate<ffi.Uint8>(data.length);
-    try {
-      ptr.asTypedList(data.length).setAll(0, data);
-      final packed = fn(ptr, data.length);
-      final h1 = (packed >>> 32) & 0xFFFFFFFF;
-      final h2 = packed & 0xFFFFFFFF;
-      return '${h1.toRadixString(16).padLeft(8, '0')}${h2.toRadixString(16).padLeft(8, '0')}';
-    } finally {
-      malloc.free(ptr);
-    }
+    if (data.isEmpty) return '811c9dc5cbf29ce4';
+    final ptr = _ensureIn(data.length);
+    ptr.asTypedList(data.length).setRange(0, data.length, data);
+    return _formatPackedHash(fn(ptr, data.length));
   }
 
-  /// Computes FNV-1a 64-bit hash via native Rust (`vaulty_rust_chunker` or `direct_share_core`).
-  /// Returns `null` if neither native library is loaded.
   int? tryFnv64(Uint8List data) {
     final fn = _fnv64 ?? _coreFnv64;
     if (fn == null) return null;
     if (data.isEmpty) return fn(ffi.nullptr, 0);
-    final ptr = malloc.allocate<ffi.Uint8>(data.length);
-    try {
-      ptr.asTypedList(data.length).setAll(0, data);
-      return fn(ptr, data.length);
-    } finally {
-      malloc.free(ptr);
-    }
+    final ptr = _ensureIn(data.length);
+    ptr.asTypedList(data.length).setRange(0, data.length, data);
+    return fn(ptr, data.length);
   }
 
-  /// Verifies FNV-1a 64-bit checksum in Rust. Returns `null` when native chunker is unavailable.
   bool? tryVerifyFnv64(Uint8List data, int expectedHash) {
     final fn = _verifyFnv64;
     if (fn == null) return null;
     if (data.isEmpty) return fn(ffi.nullptr, 0, expectedHash) == 1;
-    final ptr = malloc.allocate<ffi.Uint8>(data.length);
-    try {
-      ptr.asTypedList(data.length).setAll(0, data);
-      return fn(ptr, data.length, expectedHash) == 1;
-    } finally {
-      malloc.free(ptr);
-    }
+    final ptr = _ensureIn(data.length);
+    ptr.asTypedList(data.length).setRange(0, data.length, data);
+    return fn(ptr, data.length, expectedHash) == 1;
   }
 
-  /// Streams a file directly in native Rust with a fixed 256 KB buffer and returns
-  /// each chunk's FNV-1a 64-bit hash. Returns `null` if native chunker isn't loaded or fails.
   List<int>? tryHashFileChunks({
     required String path,
     required int chunkSize,
@@ -322,8 +493,6 @@ class DirectShareFfi {
     }
   }
 
-  /// Zero-copy offset write directly from native Rust. Returns `true` on success,
-  /// `false` if native library is unavailable or failed (caller should fall back to Dart).
   bool tryReconstructChunk({
     required String destPath,
     required int offset,
@@ -332,17 +501,14 @@ class DirectShareFfi {
     final fn = _reconstructChunk;
     if (fn == null) return false;
     final pathPtr = destPath.toNativeUtf8();
-    final dataPtr = data.isEmpty
-        ? ffi.nullptr.cast<ffi.Uint8>()
-        : malloc.allocate<ffi.Uint8>(data.length);
+    final dataPtr = data.isEmpty ? ffi.nullptr.cast<ffi.Uint8>() : _ensureIn(data.length);
     try {
       if (data.isNotEmpty) {
-        dataPtr.asTypedList(data.length).setAll(0, data);
+        dataPtr.asTypedList(data.length).setRange(0, data.length, data);
       }
       return fn(pathPtr, offset, dataPtr, data.length) == 0;
     } finally {
       malloc.free(pathPtr);
-      if (data.isNotEmpty) malloc.free(dataPtr);
     }
   }
 }

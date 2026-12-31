@@ -664,7 +664,11 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
     try {
       final connectJobs = <Future<TransferLink?>>[];
       if (config.wifiEnabled) {
-        final count = config.parallelStreamsPerLink.clamp(1, 8);
+        final recommended = caps?.recommendedStreams ?? config.parallelStreamsPerLink;
+        final count = (recommended > config.parallelStreamsPerLink
+                ? recommended
+                : config.parallelStreamsPerLink)
+            .clamp(1, 8);
         for (var i = 0; i < count; i++) {
           final id = nextId++;
           connectJobs.add(
@@ -679,16 +683,20 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
         }
       }
       if (config.usbEnabled && host != UsbTransportHelper.adbTunnelHost) {
-        final id = nextId++;
-        connectJobs.add(
-          TcpTransferLink.connect(
-            id: id,
-            medium: TransferMedium.usb,
-            host: UsbTransportHelper.adbTunnelHost,
-            port: UsbTransportHelper.adbTunnelPort,
-            timeout: const Duration(milliseconds: 900),
-          ).then<TransferLink?>((l) => l, onError: (_) => null),
-        );
+        // Open parallel USB tunnel streams (saturates USB 3.0 / adb reverse cleanly).
+        final usbStreams = (caps?.hasUsb3 == true) ? 4 : 2;
+        for (var i = 0; i < usbStreams; i++) {
+          final id = nextId++;
+          connectJobs.add(
+            TcpTransferLink.connect(
+              id: id,
+              medium: TransferMedium.usb,
+              host: UsbTransportHelper.adbTunnelHost,
+              port: UsbTransportHelper.adbTunnelPort,
+              timeout: const Duration(milliseconds: 900),
+            ).then<TransferLink?>((l) => l, onError: (_) => null),
+          );
+        }
       }
       final results = await Future.wait(connectJobs);
       for (final l in results) {
@@ -716,10 +724,17 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
       }
 
       final wifiOnly = links.every((l) => l.medium == TransferMedium.wifi);
-      final effectiveInFlightBytes = wifiOnly
-          ? (Platform.isAndroid ? 4 * 1024 * 1024 : 8 * 1024 * 1024)
+      final fastLink =
+          (caps?.hasUsb3 == true) || (caps?.hasWifi6OrEthernet == true);
+      final is5Ghz = (caps?.wifiFreqMhz ?? 0) >= 5000;
+      final effectiveInFlightBytes = fastLink
+          ? (Platform.isAndroid ? 16 * 1024 * 1024 : 32 * 1024 * 1024)
+          : wifiOnly
+          ? (is5Ghz
+                ? (Platform.isAndroid ? 12 * 1024 * 1024 : 24 * 1024 * 1024)
+                : (Platform.isAndroid ? 6 * 1024 * 1024 : 12 * 1024 * 1024))
           : config.maxInFlightMb * 1024 * 1024;
-      final overrideChunkBytes = (wifiOnly && Platform.isAndroid)
+      final overrideChunkBytes = (wifiOnly && Platform.isAndroid && !is5Ghz && !fastLink)
           ? 1024 * 1024
           : null;
 

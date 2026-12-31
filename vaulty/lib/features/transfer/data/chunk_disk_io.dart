@@ -11,12 +11,11 @@ String _sha256HexSync(Uint8List bytes) => sha256.convert(bytes).toString();
 
 /// Ultra-fast 64-bit integrity checksum (FNV-1a / Murmur-style mix) for wire-speed
 /// per-chunk verification without saturating CPU cores on 1+ GB files.
-/// Runs ~10-20x faster than pure-Dart SHA-256 while catching corruption cleanly.
+/// Bit-for-bit identical to Rust `ds_hash_and_lz4_compress` / `vaulty_fast_chunk_hash`.
 String _fastChunkHashSync(Uint8List bytes) {
   var h1 = 0x811c9dc5;
   var h2 = 0xcbf29ce4;
   final len = bytes.length;
-  // Process 4 bytes at a time for maximum Dart VM throughput.
   final bd = ByteData.sublistView(bytes);
   var i = 0;
   for (; i + 4 <= len; i += 4) {
@@ -31,46 +30,192 @@ String _fastChunkHashSync(Uint8List bytes) {
   return '${h1.toRadixString(16).padLeft(8, '0')}${h2.toRadixString(16).padLeft(8, '0')}';
 }
 
-/// Zero-copy offset-based disk I/O with atomic checkpoint persistence.
-/// Never loads an entire file into RAM (safe for 2-3 GB RAM devices).
+/// Zero-copy offset-based disk I/O with adaptive lossless compression:
+/// - **LZ4 (pure Rust via FFI)**: ~500–900 MB/s compress, ~1.5–3 GB/s decompress!
+///   Wrapped with self-describing 6-byte magic header `[0x56, 0x4C ('VL')][origLen: 4B BE]`.
+/// - **Zlib adaptive fallback**: Used on slow links (<20 MB/s) when best ratio wins,
+///   and automatically accepted on receive for 100% backward compatibility with older APKs.
+/// - **Entropy pre-probe (~2–5 us)**: Immediately bypasses encrypted, random, or
+///   already-compressed chunks without burning CPU on megabytes of data.
 class ChunkDiskIO {
   static final _fastZlib = ZLibCodec(level: 1);
+  static final _ratioZlib = ZLibCodec(level: 4);
+
+  /// 2-byte magic prefix distinguishing Rust LZ4-framed chunks inside `FrameType.compressedChunk`
+  /// from legacy raw Zlib payloads (`0x78 ...`). Note `0x56 0x4C` never collides with Zlib CMF/FLG!
+  static const int lz4Magic0 = 0x56; // 'V'
+  static const int lz4Magic1 = 0x4C; // 'L'
+  static const int lz4HeaderBytes = 6;
+
   static const _preCompressedExts = <String>{
-    'jpg', 'jpeg', 'png', 'webp', 'heic', 'avif', 'gif',
-    'mp4', 'mkv', 'mov', 'webm', 'avi',
-    'mp3', 'aac', 'ogg', 'opus', 'flac', 'm4a',
-    'zip', 'gz', '7z', 'rar', 'xz', 'zst', 'apk', 'pdf',
+    'jpg', 'jpeg', 'png', 'webp', 'heic', 'heif', 'avif', 'gif',
+    'mp4', 'mkv', 'mov', 'webm', 'avi', 'm4v', '3gp',
+    'mp3', 'aac', 'ogg', 'opus', 'flac', 'm4a', 'wav',
+    'zip', 'gz', 'bz2', '7z', 'rar', 'xz', 'zst', 'lz4', 'apk', 'aab', 'ipa',
+    'pdf', 'docx', 'xlsx', 'pptx', 'epub', 'woff2',
   };
 
-  /// Returns true when [fileName] is worth attempting fast level-1 zlib compression.
+  /// Returns true when [fileName] is worth attempting lossless compression at [estThroughputMbps].
   /// Delegates to Rust `direct_share_core` (`ds_select_compression`) when loaded.
-  static bool isCompressible(String fileName) {
+  static bool isCompressible(
+    String fileName, {
+    double estThroughputMbps = 25.0,
+  }) {
     final ffi = DirectShareFfi.instance;
     if (ffi.isNativeLoaded) {
       return ffi.selectCompressionMode(
             fileName: fileName,
             logicalCores: Platform.numberOfProcessors,
-            estThroughputMbps: 25.0,
+            estThroughputMbps: estThroughputMbps,
           ) !=
           0;
     }
+    if (estThroughputMbps >= 220.0) return false;
     final dot = fileName.lastIndexOf('.');
     if (dot < 0 || dot == fileName.length - 1) return true;
-    return !_preCompressedExts.contains(fileName.substring(dot + 1).toLowerCase());
+    return !_preCompressedExts.contains(
+      fileName.substring(dot + 1).toLowerCase(),
+    );
   }
 
-  /// Compresses [data] only if it achieves >= 10% size savings; otherwise returns raw bytes.
+  /// Wraps a raw LZ4 block with its 6-byte self-describing header.
+  static Uint8List wrapLz4(Uint8List lz4Payload, int originalLen) {
+    final out = Uint8List(lz4HeaderBytes + lz4Payload.length);
+    out[0] = lz4Magic0;
+    out[1] = lz4Magic1;
+    ByteData.sublistView(out, 2, 6).setUint32(0, originalLen, Endian.big);
+    out.setRange(lz4HeaderBytes, out.length, lz4Payload);
+    return out;
+  }
+
+  static bool isLz4Framed(Uint8List wire) =>
+      wire.length >= lz4HeaderBytes &&
+      wire[0] == lz4Magic0 &&
+      wire[1] == lz4Magic1;
+
+  /// Fused **single-FFI-crossing** fast hash + entropy probe + adaptive lossless compression.
+  ///
+  /// - When `peerSupportsLz4 && ffi.hasLz4`: runs hash + entropy + LZ4 in one native Rust call.
+  ///   On slow links (`estThroughputMbps < 20.0`) with multi-core CPUs, also checks Zlib-4
+  ///   and picks whichever achieves the smallest wire payload!
+  /// - Otherwise: uses fast Zlib-1 only if it saves >= 8% (backward-compatible with older APKs).
+  static (Uint8List wireData, bool compressed, String hash16) hashAndMaybeCompress(
+    Uint8List data, {
+    required bool tryCompress,
+    required bool peerSupportsLz4,
+    double estThroughputMbps = 25.0,
+  }) {
+    final ffi = DirectShareFfi.instance;
+    final wantLz4 = tryCompress && peerSupportsLz4 && ffi.hasLz4;
+
+    // Fast path: 1 single crossing into Rust computes hash + entropy probe + LZ4!
+    if (ffi.hasLz4) {
+      final res = ffi.tryHashAndLz4Compress(
+        data,
+        tryCompress: wantLz4 && estThroughputMbps < 220.0,
+      );
+      if (res != null) {
+        final (hash16, lz4Raw) = res;
+        if (tryCompress && !peerSupportsLz4 && data.length >= 4096) {
+          // Legacy peer expects Zlib — still use Rust entropy probe to avoid wasting CPU!
+          final looksCompressible = ffi.tryIsCompressibleSample(data) ?? true;
+          if (!looksCompressible) return (data, false, hash16);
+          final (z, ok) = maybeCompressZlib(data, highRatio: estThroughputMbps < 20.0);
+          return (z, ok, hash16);
+        }
+        if (lz4Raw != null) {
+          // On slow links (< 20 MB/s) with >=4 cores, pick Zlib-4 if it beats LZ4 by >= 12%.
+          if (estThroughputMbps < 20.0 &&
+              Platform.numberOfProcessors >= 4 &&
+              data.length <= 4 * 1024 * 1024) {
+            final z = Uint8List.fromList(_ratioZlib.encode(data));
+            if (z.length * 100 < lz4Raw.length * 88) {
+              return (z, true, hash16);
+            }
+          }
+          final wrapped = wrapLz4(lz4Raw, data.length);
+          if (wrapped.length * 100 < data.length * 95) {
+            return (wrapped, true, hash16);
+          }
+        }
+        return (data, false, hash16);
+      }
+    }
+
+    // Pure-Dart fallback (or when only vaulty_rust_chunker is loaded).
+    final hash16 = fastChunkHash(data);
+    if (!tryCompress || estThroughputMbps >= 220.0 || data.length < 4096) {
+      return (data, false, hash16);
+    }
+    final (wire, ok) = maybeCompressZlib(data, highRatio: estThroughputMbps < 20.0);
+    return (wire, ok, hash16);
+  }
+
+  /// Compresses [data] with Zlib only if it saves >= 8% (backward-compatible).
   static (Uint8List bytes, bool compressed) maybeCompress(Uint8List data) {
+    final ffi = DirectShareFfi.instance;
+    if (ffi.hasLz4 && data.length >= 4096) {
+      final lz4 = ffi.tryLz4Compress(data);
+      if (lz4 != null) {
+        final wrapped = wrapLz4(lz4, data.length);
+        if (wrapped.length * 100 < data.length * 94) {
+          return (wrapped, true);
+        }
+      }
+      return (data, false);
+    }
+    return maybeCompressZlib(data);
+  }
+
+  static (Uint8List bytes, bool compressed) maybeCompressZlib(
+    Uint8List data, {
+    bool highRatio = false,
+  }) {
     if (data.length < 4096) return (data, false);
-    final out = Uint8List.fromList(_fastZlib.encode(data));
-    if (out.length < (data.length * 0.90).round()) {
+    final out = Uint8List.fromList(
+      (highRatio ? _ratioZlib : _fastZlib).encode(data),
+    );
+    if (out.length < (data.length * 0.92).round()) {
       return (out, true);
     }
     return (data, false);
   }
 
-  static Uint8List decompress(Uint8List data) =>
-      Uint8List.fromList(_fastZlib.decode(data));
+  /// Decompresses either an LZ4-framed payload (`VL` header) or legacy raw Zlib payload.
+  static Uint8List decompress(Uint8List wire) {
+    if (isLz4Framed(wire)) {
+      final origLen = ByteData.sublistView(wire, 2, 6).getUint32(0, Endian.big);
+      final body = Uint8List.sublistView(wire, lz4HeaderBytes);
+      final dec = DirectShareFfi.instance.tryLz4Decompress(body, origLen);
+      if (dec == null) {
+        throw const FormatException('LZ4 native decompression unavailable or corrupt');
+      }
+      return dec;
+    }
+    return Uint8List.fromList(_fastZlib.decode(wire));
+  }
+
+  /// Fused **single-FFI-crossing** decompress + wire-compatible fast hash on receive.
+  static (Uint8List bytes, String hash16) decompressAndHash(
+    Uint8List wire, {
+    required bool isCompressed,
+    required bool needFastHash,
+  }) {
+    if (!isCompressed) {
+      return (wire, needFastHash ? fastChunkHash(wire) : '');
+    }
+    if (isLz4Framed(wire)) {
+      final origLen = ByteData.sublistView(wire, 2, 6).getUint32(0, Endian.big);
+      final body = Uint8List.sublistView(wire, lz4HeaderBytes);
+      final res = DirectShareFfi.instance.tryLz4DecompressAndHash(body, origLen);
+      if (res != null) {
+        return res;
+      }
+      throw const FormatException('LZ4 native decompression failed or corrupt');
+    }
+    final data = Uint8List.fromList(_fastZlib.decode(wire));
+    return (data, needFastHash ? fastChunkHash(data) : '');
+  }
 
   static String sha256Hex(Uint8List bytes) => _sha256HexSync(bytes);
 
@@ -102,7 +247,11 @@ class ChunkDiskIO {
     final size = stat.size;
     final chunkSize =
         overrideChunkSize ??
-        DirectShareFfi.instance.adaptiveChunkSize(fileBytes: size);
+        DirectShareFfi.instance.adaptiveChunkSize(
+          fileBytes: size,
+          estThroughputMbps: estimatedMaxMbps ?? 25.0,
+          activeTransports: mediums.isEmpty ? 1 : mediums.length,
+        );
     final totalChunks = size == 0 ? 0 : ((size + chunkSize - 1) ~/ chunkSize);
     final name = file.uri.pathSegments.isNotEmpty
         ? file.uri.pathSegments.last
@@ -159,7 +308,7 @@ class ChunkDiskIO {
           );
         }
         chunkHashes.add(
-          fastHash ? _fastChunkHashSync(chunk) : await sha256HexAsync(chunk),
+          fastHash ? fastChunkHash(chunk) : await sha256HexAsync(chunk),
         );
         wholeHasher?.add(chunk);
       }

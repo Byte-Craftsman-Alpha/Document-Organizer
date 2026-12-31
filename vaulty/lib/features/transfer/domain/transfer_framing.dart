@@ -37,68 +37,101 @@ class TransferFrame {
   }
 }
 
-/// Stream-safe incremental parser handling partial reads and coalesced TCP frames.
+/// Stream-safe **O(N) amortized** incremental frame parser.
+///
+/// Uses a single compacting, geometrically growing buffer instead of copying
+/// the entire pending chunk on every TCP packet (eliminates the O(N²) bandwidth
+/// amplification on 4–8 MB chunks over 16–64 KB TCP reads!).
 class FrameDecoder {
-  final _buffer = BytesBuilder(copy: false);
-  Uint8List _pending = Uint8List(0);
+  Uint8List _buf = Uint8List(64 * 1024);
+  int _read = 0;
+  int _write = 0;
+
+  int get bufferedBytes => _write - _read;
 
   void add(Uint8List chunk) {
-    if (_pending.isEmpty) {
-      _pending = chunk;
-    } else {
-      _buffer
-        ..add(_pending)
-        ..add(chunk);
-      _pending = _buffer.takeBytes();
+    final n = chunk.length;
+    if (n == 0) return;
+
+    final freeTail = _buf.length - _write;
+    if (freeTail < n) {
+      final avail = _write - _read;
+      // Compact in-place first when read cursor has advanced significantly.
+      if (avail + n <= _buf.length) {
+        if (_read > 0) {
+          _buf.setRange(0, avail, _buf, _read);
+          _read = 0;
+          _write = avail;
+        }
+      } else {
+        // Geometric 2× growth to keep appends amortized O(1).
+        var nextCap = _buf.length;
+        final needed = avail + n;
+        while (nextCap < needed) {
+          nextCap *= 2;
+        }
+        final next = Uint8List(nextCap);
+        if (avail > 0) {
+          next.setRange(0, avail, _buf, _read);
+        }
+        _buf = next;
+        _read = 0;
+        _write = avail;
+      }
     }
+
+    _buf.setRange(_write, _write + n, chunk);
+    _write += n;
   }
 
   /// Extracts all complete frames currently buffered.
   /// Throws [FormatException] if magic bytes or payload length are invalid.
   List<TransferFrame> takeFrames() {
     final frames = <TransferFrame>[];
-    var offset = 0;
-    while (_pending.length - offset >= TransferFrame.headerSize) {
-      if (_pending[offset] != TransferFrame.magic0 ||
-          _pending[offset + 1] != TransferFrame.magic1) {
+    while (_write - _read >= TransferFrame.headerSize) {
+      if (_buf[_read] != TransferFrame.magic0 ||
+          _buf[_read + 1] != TransferFrame.magic1) {
         throw const FormatException('Invalid frame magic bytes');
       }
-      final ver = _pending[offset + 2];
+      final ver = _buf[_read + 2];
       if (ver != TransferFrame.version) {
         throw FormatException('Unsupported frame version: $ver');
       }
-      final type = FrameType.fromCode(_pending[offset + 3]);
+      final type = FrameType.fromCode(_buf[_read + 3]);
       if (type == null) {
-        throw FormatException(
-          'Unknown frame type: ${_pending[offset + 3]}',
-        );
+        throw FormatException('Unknown frame type: ${_buf[_read + 3]}');
       }
       final header = ByteData.sublistView(
-        _pending,
-        offset,
-        offset + TransferFrame.headerSize,
+        _buf,
+        _read,
+        _read + TransferFrame.headerSize,
       );
       final length = header.getUint32(4, Endian.big);
       if (length > TransferFrame.maxPayloadSize) {
         throw FormatException('Frame payload exceeds limit: $length');
       }
       final frameTotal = TransferFrame.headerSize + length;
-      if (_pending.length - offset < frameTotal) {
+      if (_write - _read < frameTotal) {
         break; // wait for more bytes
       }
       final nonce = Uint8List.fromList(
-        _pending.sublist(offset + 8, offset + 20),
+        Uint8List.sublistView(_buf, _read + 8, _read + 20),
       );
       final payload = Uint8List.fromList(
-        _pending.sublist(offset + 20, offset + frameTotal),
+        Uint8List.sublistView(_buf, _read + 20, _read + frameTotal),
       );
       frames.add(TransferFrame(type: type, nonce: nonce, payload: payload));
-      offset += frameTotal;
+      _read += frameTotal;
     }
-    if (offset > 0) {
-      _pending = offset >= _pending.length
-          ? Uint8List(0)
-          : Uint8List.sublistView(_pending, offset);
+
+    // Reset cursors eagerly when drained so subsequent frames hit index 0.
+    if (_read == _write) {
+      _read = 0;
+      _write = 0;
+      // Release oversized scratch buffer once drained after a huge burst (> 16 MB).
+      if (_buf.length > 16 * 1024 * 1024) {
+        _buf = Uint8List(256 * 1024);
+      }
     }
     return frames;
   }

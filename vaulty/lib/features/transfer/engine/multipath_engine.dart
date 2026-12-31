@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart' show SimpleKeyPair;
 import '../data/chunk_disk_io.dart';
+import '../data/direct_share_ffi.dart';
 import '../data/transfer_crypto.dart';
 import '../domain/safe_filename.dart';
 import '../domain/transfer_framing.dart';
@@ -180,26 +181,34 @@ class MultiPathEngine {
     var approved = !waitForApproval;
     var declined = false;
     var peerCancelled = false;
+    var peerSupportsLz4 = false;
     String? fatalError;
     var lastProgressMs = DateTime.now().millisecondsSinceEpoch;
+    var lastEmitMs = 0;
+    final ackedSet = <int>{};
+    var exactAckedBytes = 0;
     final sendSpeedSw = Stopwatch();
     if (!waitForApproval) sendSpeedSw.start();
     var peakSendBps = 0.0;
 
-    int ackedBytes() => (scheduler.completedCount * manifest.chunkSize).clamp(
-      0,
-      manifest.sizeBytes,
-    );
+    int ackedBytes() => exactAckedBytes.clamp(0, manifest.sizeBytes);
 
     double currentSendBps() {
       final sec = sendSpeedSw.elapsedMilliseconds / 1000.0;
-      if (sec <= 0.1 || ackedBytes() == 0) return 0;
-      final bps = ackedBytes() / sec;
+      if (sec <= 0.05 || exactAckedBytes == 0) return 0;
+      final bps = exactAckedBytes / sec;
       if (bps > peakSendBps) peakSendBps = bps;
       return bps;
     }
 
-    void emit(TransferState state, {String? error}) {
+    void emit(TransferState state, {String? error, bool force = false}) {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (!force &&
+          state == TransferState.transferring &&
+          nowMs - lastEmitMs < 40) {
+        return;
+      }
+      lastEmitMs = nowMs;
       onSnapshot?.call(
         TransferSnapshot(
           state: state,
@@ -292,42 +301,58 @@ class MultiPathEngine {
         return;
       }
       final dispatches = scheduler.pollDispatches();
-      for (final d in dispatches) {
-        final link = _links[d.linkId];
-        if (link == null || !link.isConnected) {
-          scheduler.markFailed(d.chunkIndex, d.linkId);
-          continue;
-        }
-        try {
-          final data = await serialRead(d.linkId, () async {
-            final handle = await handleFor(d.linkId);
-            return ChunkDiskIO.readChunk(handle, manifest, d.chunkIndex);
-          });
-          final shouldTryCompress =
-              autoCompress && ChunkDiskIO.isCompressible(manifest.fileName);
-          final (wireData, compressed) = shouldTryCompress
-              ? ChunkDiskIO.maybeCompress(data)
-              : (data, false);
-          final body = useStreamHash
-              ? ChunkCodec.encodeChunkWithHash(
-                  d.chunkIndex,
-                  d.chunkIndex * manifest.chunkSize,
-                  ChunkDiskIO.fastChunkHash(data),
-                  wireData,
-                )
-              : ChunkCodec.encodeChunk(
-                  d.chunkIndex,
-                  d.chunkIndex * manifest.chunkSize,
-                  wireData,
-                );
-          await sendEncrypted(
-            link,
-            compressed ? FrameType.compressedChunk : FrameType.chunk,
-            body,
-          );
-        } catch (_) {
-          scheduler.markFailed(d.chunkIndex, d.linkId);
-        }
+      if (dispatches.isNotEmpty) {
+        final liveMbps = currentSendBps() > 0
+            ? currentSendBps() / (1024 * 1024)
+            : (estimatedMaxMbps ?? 25.0);
+        final shouldTryCompress =
+            autoCompress &&
+            ChunkDiskIO.isCompressible(
+              manifest.fileName,
+              estThroughputMbps: liveMbps,
+            );
+        // Dispatch every (chunk, link) concurrently — zero head-of-line blocking across links!
+        await Future.wait(
+          dispatches.map((d) async {
+            final link = _links[d.linkId];
+            if (link == null || !link.isConnected) {
+              scheduler.markFailed(d.chunkIndex, d.linkId);
+              return;
+            }
+            try {
+              final data = await serialRead(d.linkId, () async {
+                final handle = await handleFor(d.linkId);
+                return ChunkDiskIO.readChunk(handle, manifest, d.chunkIndex);
+              });
+              final (wireData, compressed, hash16) =
+                  ChunkDiskIO.hashAndMaybeCompress(
+                    data,
+                    tryCompress: shouldTryCompress,
+                    peerSupportsLz4: peerSupportsLz4,
+                    estThroughputMbps: liveMbps,
+                  );
+              final body = useStreamHash
+                  ? ChunkCodec.encodeChunkWithHash(
+                      d.chunkIndex,
+                      d.chunkIndex * manifest.chunkSize,
+                      hash16,
+                      wireData,
+                    )
+                  : ChunkCodec.encodeChunk(
+                      d.chunkIndex,
+                      d.chunkIndex * manifest.chunkSize,
+                      wireData,
+                    );
+              await sendEncrypted(
+                link,
+                compressed ? FrameType.compressedChunk : FrameType.chunk,
+                body,
+              );
+            } catch (_) {
+              scheduler.markFailed(d.chunkIndex, d.linkId);
+            }
+          }),
+        );
       }
       if (scheduler.isComplete && !completer.isCompleted) {
         completer.complete();
@@ -337,6 +362,10 @@ class MultiPathEngine {
     }
 
     try {
+      final seededSpeedBps =
+          ((estimatedMaxMbps ?? 25.0) * 1024.0 * 1024.0 / links.length)
+              .clamp(1024.0 * 1024.0, 250.0 * 1024.0 * 1024.0)
+              .toDouble();
       for (final link in links) {
         _links[link.id] = link;
         scheduler.registerLink(
@@ -344,9 +373,13 @@ class MultiPathEngine {
             linkId: link.id,
             medium: link.medium,
             speedBps: link.medium == TransferMedium.bluetooth
-                ? 512 * 1024
-                : 15 * 1024 * 1024,
-            rttMs: link.medium == TransferMedium.usb ? 4 : 18,
+                ? 512.0 * 1024.0
+                : link.medium == TransferMedium.usb
+                ? (seededSpeedBps > 40.0 * 1024.0 * 1024.0
+                    ? seededSpeedBps
+                    : 40.0 * 1024.0 * 1024.0)
+                : seededSpeedBps,
+            rttMs: link.medium == TransferMedium.usb ? 3 : 16,
           ),
         );
         _subs[link.id] = link.frames.listen(
@@ -355,6 +388,13 @@ class MultiPathEngine {
               if (frame.type == FrameType.pairOk && localKeyPair != null) {
                 final remoteMap =
                     jsonDecode(utf8.decode(frame.payload)) as Map<String, dynamic>;
+                final remoteCodecs =
+                    (remoteMap['codecs'] as List<dynamic>?)
+                        ?.map((e) => e.toString())
+                        .toSet() ??
+                    const <String>{};
+                peerSupportsLz4 =
+                    remoteCodecs.contains('lz4') && DirectShareFfi.instance.hasLz4;
                 final pubBytes = base64Decode(remoteMap['pub'] as String);
                 sessionCrypto = await TransferCrypto.derive(
                   localPair: localKeyPair,
@@ -400,7 +440,12 @@ class MultiPathEngine {
                   utf8.decode(plain),
                 );
                 for (var i = 0; i < manifest.totalChunks; i++) {
-                  if (bm.get(i)) scheduler.markAcked(i, link.id);
+                  if (bm.get(i)) {
+                    if (ackedSet.add(i)) {
+                      exactAckedBytes += manifest.lengthOfChunk(i);
+                    }
+                    scheduler.markAcked(i, link.id);
+                  }
                 }
                 lastProgressMs = DateTime.now().millisecondsSinceEpoch;
                 await pump();
@@ -428,6 +473,9 @@ class MultiPathEngine {
                 final (index, status) = ChunkCodec.decodeAck(plain);
                 if (status == 0) {
                   lastProgressMs = DateTime.now().millisecondsSinceEpoch;
+                  if (ackedSet.add(index)) {
+                    exactAckedBytes += manifest.lengthOfChunk(index);
+                  }
                   scheduler.markAcked(index, link.id);
                 } else {
                   scheduler.markFailed(index, link.id);
@@ -467,6 +515,11 @@ class MultiPathEngine {
             'pub': base64Encode(pubBytes),
             'name': senderName ?? 'Vaulty Sender',
             'turbo': !encryptChunks,
+            'codecs': [
+              'raw',
+              'zlib',
+              if (DirectShareFfi.instance.hasLz4) 'lz4',
+            ],
           }),
         );
         await sendEncrypted(links.first, FrameType.hello, Uint8List.fromList(hello));
@@ -626,6 +679,9 @@ class MultiPathEngine {
     var turboMode = false;
     var receivedBytes = 0;
     var lastRecvMs = DateTime.now().millisecondsSinceEpoch;
+    var lastRecvEmitMs = 0;
+    var checkpointPending = false;
+    Future<void> checkpointTail = Future.value();
     String? recvError;
     final speedSw = Stopwatch()..start();
     var peakBps = 0.0;
@@ -645,7 +701,14 @@ class MultiPathEngine {
       return bps;
     }
 
-    void emit(TransferState state, {String? error}) {
+    void emit(TransferState state, {String? error, bool force = false}) {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (!force &&
+          state == TransferState.transferring &&
+          nowMs - lastRecvEmitMs < 40) {
+        return;
+      }
+      lastRecvEmitMs = nowMs;
       final m = manifest;
       final b = bitmask;
       onSnapshot?.call(
@@ -653,9 +716,7 @@ class MultiPathEngine {
           state: state,
           fileName: m?.fileName,
           totalBytes: m?.sizeBytes ?? 0,
-          transferredBytes: (m == null || b == null)
-              ? 0
-              : (b.completedCount * m.chunkSize).clamp(0, m.sizeBytes),
+          transferredBytes: receivedBytes.clamp(0, m?.sizeBytes ?? 0),
           completedChunks: b?.completedCount ?? 0,
           totalChunks: m?.totalChunks ?? 0,
           aggregateSpeedBps: currentBps(),
@@ -745,6 +806,11 @@ class MultiPathEngine {
                   jsonEncode({
                     'v': TransferFrame.version,
                     'pub': base64Encode(localPub),
+                    'codecs': [
+                      'raw',
+                      'zlib',
+                      if (DirectShareFfi.instance.hasLz4) 'lz4',
+                    ],
                   }),
                 ),
               ),
@@ -877,7 +943,21 @@ class MultiPathEngine {
                       ? manifest!.chunkHashes[index]
                       : '';
             }
-            final data = isCompressed ? ChunkDiskIO.decompress(rawWire) : rawWire;
+            final needFastHash = isStreamHash || expectedHash.length == 16;
+            late final Uint8List data;
+            late final String actualHash;
+            if (needFastHash) {
+              final res = ChunkDiskIO.decompressAndHash(
+                rawWire,
+                isCompressed: isCompressed,
+                needFastHash: true,
+              );
+              data = res.$1;
+              actualHash = res.$2;
+            } else {
+              data = isCompressed ? ChunkDiskIO.decompress(rawWire) : rawWire;
+              actualHash = await ChunkDiskIO.sha256HexAsync(data);
+            }
             if (index < 0 || index >= manifest!.totalChunks) {
               await sendEncrypted(
                 link,
@@ -894,9 +974,6 @@ class MultiPathEngine {
               );
               return;
             }
-            final actualHash = (isStreamHash || expectedHash.length == 16)
-                ? ChunkDiskIO.fastChunkHash(data)
-                : await ChunkDiskIO.sha256HexAsync(data);
             if (actualHash != expectedHash) {
               await sendEncrypted(
                 link,
@@ -909,20 +986,28 @@ class MultiPathEngine {
             bitmask!.set(index);
             receivedBytes += data.length;
             lastRecvMs = DateTime.now().millisecondsSinceEpoch;
-            if (bitmask!.completedCount % 16 == 0 || bitmask!.isComplete) {
-              await serialIo(
-                () => ChunkDiskIO.saveCheckpoint(
-                  checkpointFile!,
-                  manifest!,
-                  bitmask!,
-                ),
-              );
-            }
+            // Send ACK immediately after validated write — persist checkpoint off the ACK critical path!
             await sendEncrypted(
               link,
               FrameType.ack,
               ChunkCodec.encodeAck(index, status: 0),
             );
+            if (!checkpointPending &&
+                (bitmask!.completedCount % 32 == 0 || bitmask!.isComplete)) {
+              checkpointPending = true;
+              final mSnap = manifest!;
+              final bSnap = ChunkBitmask.fromBytes(
+                bitmask!.totalChunks,
+                bitmask!.toBytes(),
+              );
+              checkpointTail = checkpointTail.then((_) async {
+                try {
+                  await ChunkDiskIO.saveCheckpoint(checkpointFile!, mSnap, bSnap);
+                } catch (_) {} finally {
+                  checkpointPending = false;
+                }
+              });
+            }
             emit(TransferState.transferring);
             if (bitmask!.isComplete && !doneCompleter.isCompleted) {
               doneCompleter.complete();
@@ -1036,12 +1121,13 @@ class MultiPathEngine {
         return snap;
       }
 
-      emit(TransferState.reconstructing);
+      emit(TransferState.reconstructing, force: true);
+      await checkpointTail;
       await raf?.flush();
       await raf?.close();
       raf = null;
 
-      emit(TransferState.verifying);
+      emit(TransferState.verifying, force: true);
       final useFullSha =
           manifest!.wholeFileSha256 != 'stream:fast' &&
           !manifest!.wholeFileSha256.startsWith('fast:') &&
