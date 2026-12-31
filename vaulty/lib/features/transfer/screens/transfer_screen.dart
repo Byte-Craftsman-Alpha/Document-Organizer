@@ -23,7 +23,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
   final portCtrl = TextEditingController(
     text: '${LanDiscovery.defaultTransferPort}',
   );
-  MultiPathEngine? _activeEngine;
+  MultiPathEngine? _activeSendEngine;
+  MultiPathEngine? _activeReceiveEngine;
   ServerSocket? _receiverServer;
   bool receiving = false;
   bool scanning = false;
@@ -58,7 +59,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
 
   @override
   void dispose() {
-    _activeEngine?.cancel();
+    _activeSendEngine?.cancel();
+    _activeReceiveEngine?.cancel();
     _receiverServer?.close();
     ref.read(lanDiscoveryProvider).stop();
     hostCtrl.dispose();
@@ -286,7 +288,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
         return;
       }
 
-      _activeEngine = MultiPathEngine(
+      final sendEngine = MultiPathEngine(
         onSnapshot: (snap) {
           if (mounted) {
             if (snap.aggregateSpeedBps > peakSpeedBps) {
@@ -296,7 +298,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
           }
         },
       );
-      final result = await _activeEngine!.sendFile(
+      _activeSendEngine = sendEngine;
+      final result = await sendEngine.sendFile(
         file: file,
         links: links,
         maxInFlightBytes: config.maxInFlightMb * 1024 * 1024,
@@ -316,7 +319,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
         );
       }
     } finally {
-      _activeEngine = null;
+      _activeSendEngine = null;
       for (final l in links) {
         await l.close();
       }
@@ -326,8 +329,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
   Future<void> _toggleReceive() async {
     final discovery = ref.read(lanDiscoveryProvider);
     if (receiving) {
-      _activeEngine?.cancel();
-      _activeEngine = null;
+      _activeReceiveEngine?.cancel();
+      _activeReceiveEngine = null;
       await _receiverServer?.close();
       _receiverServer = null;
       discovery.stopReceivingBeacon();
@@ -373,8 +376,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
         );
 
         // If a receive session is already active, attach sockets #2..N directly!
-        if (_activeEngine != null) {
-          _activeEngine!.attachReceiverLink(link);
+        if (_activeReceiveEngine != null) {
+          _activeReceiveEngine!.attachReceiverLink(link);
           return;
         }
 
@@ -389,7 +392,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
             }
           },
         );
-        _activeEngine = engine;
+        _activeReceiveEngine = engine;
         engine
             .receiveFile(
               outputDir: outDir,
@@ -410,8 +413,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
               }
             })
             .whenComplete(() {
-              if (identical(_activeEngine, engine)) {
-                _activeEngine = null;
+              if (identical(_activeReceiveEngine, engine)) {
+                _activeReceiveEngine = null;
               }
             });
       });
@@ -660,6 +663,20 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                   if (snap.error != null) ...[
                     const SizedBox(height: Space.xs),
                     Text(snap.error!, style: context.dangerLabel),
+                  ],
+                  if (snap.state == TransferState.preparing ||
+                      snap.state == TransferState.waitingApproval ||
+                      snap.state == TransferState.transferring) ...[
+                    const SizedBox(height: Space.sm),
+                    AppButton(
+                      label: 'Cancel transfer',
+                      icon: AppIcons.close,
+                      secondary: true,
+                      onPressed: () {
+                        _activeSendEngine?.cancel();
+                        _activeReceiveEngine?.cancel();
+                      },
+                    ),
                   ],
                 ],
               ),

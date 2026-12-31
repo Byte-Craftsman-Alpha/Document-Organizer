@@ -1,0 +1,8 @@
+[package]
+name = "direct_share_adapter_android"
+version.workspace = true
+edition.workspace = true
+description = "Android platform adapter for Direct Share (Build.MODEL, LocalOnlyHotspot/WifiDirect/USB permission-aware profile)."
+
+[dependencies]
+direct_share_core = { path = "../../crates/core" }

@@ -1,0 +1,8 @@
+[package]
+name = "direct_share_adapter_windows"
+version.workspace = true
+edition.workspace = true
+description = "Windows platform adapter for Direct Share (WLAN/WinUSB/Firewall-aware profile interface)."
+
+[dependencies]
+direct_share_core = { path = "../../crates/core" }

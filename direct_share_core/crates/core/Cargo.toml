@@ -1,0 +1,13 @@
+[package]
+name = "direct_share_core"
+version.workspace = true
+edition.workspace = true
+description = "Shared cross-platform Direct Share core engine (protocol, FSM, scheduler, compression, chunking, integrity, crypto hooks, telemetry)."
+
+[lib]
+name = "direct_share_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Zero mandatory external crates so cross-compilation to Linux, Windows, and Android NDK
+# works cleanly with zero network fetches or C compiler surprises.

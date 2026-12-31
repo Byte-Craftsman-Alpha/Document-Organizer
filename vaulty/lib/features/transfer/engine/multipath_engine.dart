@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import '../data/chunk_disk_io.dart';
 import '../data/transfer_crypto.dart';
+import '../domain/safe_filename.dart';
 import '../domain/transfer_framing.dart';
 import '../domain/transfer_models.dart';
 import 'dynamic_scheduler.dart';
@@ -528,8 +529,9 @@ class MultiPathEngine {
                 await sendEncrypted(link, FrameType.approve, Uint8List(0));
               }
 
-              outputFile = File(
-                '${outputDir.path}${Platform.pathSeparator}${incoming.fileName}',
+              outputFile = await SafeFilename.uniqueFile(
+                outputDir,
+                incoming.fileName,
               );
               checkpointFile = File('${outputFile!.path}.vaulty-xfer');
               final restored = await ChunkDiskIO.loadCheckpoint(

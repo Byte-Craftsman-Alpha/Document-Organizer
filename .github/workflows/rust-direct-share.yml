@@ -1,0 +1,30 @@
+name: Rust Direct Share Core
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'direct_share_core/**'
+      - '.github/workflows/rust-direct-share.yml'
+  pull_request:
+    paths:
+      - 'direct_share_core/**'
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Cargo test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test Direct Share Rust workspace
+        working-directory: direct_share_core
+        run: cargo test --workspace --verbose
+      - name: Build release shared library
+        working-directory: direct_share_core
+        run: cargo build --release -p direct_share_core

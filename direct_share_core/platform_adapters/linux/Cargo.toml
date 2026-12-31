@@ -1,0 +1,8 @@
+[package]
+name = "direct_share_adapter_linux"
+version.workspace = true
+edition.workspace = true
+description = "Linux platform adapter for Direct Share (sysfs USB speed, Ethernet/Wi-Fi detection, least-privilege capabilities)."
+
+[dependencies]
+direct_share_core = { path = "../../crates/core" }
