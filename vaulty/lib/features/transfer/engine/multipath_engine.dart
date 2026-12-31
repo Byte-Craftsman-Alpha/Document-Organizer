@@ -189,6 +189,13 @@ class MultiPathEngine {
     var declined = false;
     var peerCancelled = false;
     var peerSupportsLz4 = false;
+    var peerSupportsDp = false;
+    final dpReadyCompleter = Completer<int?>();
+    var dpSendHandle = 0;
+    var dpCompleted = false;
+    var dpCompletedChunks = 0;
+    var dpRetries = 0;
+    var dartDataActive = false;
     String? fatalError;
     var lastProgressMs = DateTime.now().millisecondsSinceEpoch;
     var lastEmitMs = 0;
@@ -304,19 +311,29 @@ class MultiPathEngine {
       }
     };
     _forceCancel = () {
+      if (dpSendHandle != 0) DirectShareFfi.instance.cancelDp(dpSendHandle);
       if (!handshakeDone.isCompleted) handshakeDone.complete();
+      if (!dpReadyCompleter.isCompleted) dpReadyCompleter.complete(null);
       if (!approvalCompleter.isCompleted) approvalCompleter.complete(false);
       if (!completeAckCompleter.isCompleted) completeAckCompleter.complete(false);
       if (!completer.isCompleted) completer.complete();
       emit(TransferState.cancelled, error: 'Transfer cancelled.');
     };
     _onPausedChanged = () {
+      if (dpSendHandle != 0) DirectShareFfi.instance.pauseDp(dpSendHandle, _paused);
       lastProgressMs = DateTime.now().millisecondsSinceEpoch;
       emit(_paused ? TransferState.paused : TransferState.transferring);
     };
 
     Future<void> pump() async {
-      if (_cancelled || !approved || declined || peerCancelled || completer.isCompleted) {
+      if (!dartDataActive ||
+          dpSendHandle != 0 ||
+          dpCompleted ||
+          _cancelled ||
+          !approved ||
+          declined ||
+          peerCancelled ||
+          completer.isCompleted) {
         return;
       }
       if (_paused) {
@@ -429,6 +446,8 @@ class MultiPathEngine {
                     const <String>{};
                 peerSupportsLz4 =
                     remoteCodecs.contains('lz4') && DirectShareFfi.instance.hasLz4;
+                peerSupportsDp =
+                    remoteMap['dp'] == 1 && DirectShareFfi.instance.hasDataPlane;
                 final pubBytes = base64Decode(remoteMap['pub'] as String);
                 sessionCrypto = await TransferCrypto.derive(
                   localPair: localKeyPair,
@@ -484,17 +503,34 @@ class MultiPathEngine {
                 }
                 lastProgressMs = DateTime.now().millisecondsSinceEpoch;
                 await pump();
+              } else if (frame.type == FrameType.dpReady) {
+                try {
+                  final dpMap =
+                      jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
+                  final p = dpMap['port'];
+                  if (p is int && p > 0 && !dpReadyCompleter.isCompleted) {
+                    dpReadyCompleter.complete(p);
+                  }
+                } catch (_) {
+                  if (!dpReadyCompleter.isCompleted) {
+                    dpReadyCompleter.complete(null);
+                  }
+                }
               } else if (frame.type == FrameType.pause) {
                 _paused = true;
+                if (dpSendHandle != 0) DirectShareFfi.instance.pauseDp(dpSendHandle, true);
                 lastProgressMs = DateTime.now().millisecondsSinceEpoch;
                 emit(TransferState.paused);
               } else if (frame.type == FrameType.resume) {
                 _paused = false;
+                if (dpSendHandle != 0) DirectShareFfi.instance.pauseDp(dpSendHandle, false);
                 lastProgressMs = DateTime.now().millisecondsSinceEpoch;
                 emit(TransferState.transferring);
-                await pump();
+                if (dpSendHandle == 0) await pump();
               } else if (frame.type == FrameType.cancel) {
                 peerCancelled = true;
+                if (dpSendHandle != 0) DirectShareFfi.instance.cancelDp(dpSendHandle);
+                if (!dpReadyCompleter.isCompleted) dpReadyCompleter.complete(null);
                 if (!approvalCompleter.isCompleted) {
                   approvalCompleter.complete(false);
                 }
@@ -554,6 +590,7 @@ class MultiPathEngine {
             'pub': base64Encode(pubBytes),
             'name': senderName ?? 'Vaulty Sender',
             'turbo': !encryptChunks,
+            'dp': DirectShareFfi.instance.hasDataPlane ? 1 : 0,
             'codecs': [
               'raw',
               'zlib',
@@ -603,49 +640,146 @@ class MultiPathEngine {
 
       emit(TransferState.transferring);
 
-      final startActivityMs = DateTime.now().millisecondsSinceEpoch;
-      for (final l in _links.values) {
-        lastLinkActivityMs[l.id] = startActivityMs;
-      }
-      _schedulerTimer = Timer.periodic(
-        const Duration(milliseconds: 200),
-        (_) => pump(),
-      );
-      _pingTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
-        final nowMs = DateTime.now().millisecondsSinceEpoch;
-        final ts = Uint8List(8);
-        ByteData.sublistView(ts).setInt64(0, nowMs);
-        final healthyPeerExists = _links.values.any(
-          (l) =>
-              l.isConnected &&
-              (nowMs - (lastLinkActivityMs[l.id] ?? startActivityMs)) < 2500,
+      // Fast path: zero-copy multi-threaded Rust TCP/file data plane (when both peers support it).
+      final canUseDp =
+          peerSupportsDp &&
+          useStreamHash &&
+          manifest.totalChunks > 0 &&
+          sessionCrypto != null &&
+          !links.any((l) => l.medium == TransferMedium.bluetooth);
+      if (canUseDp) {
+        final dpPort = await dpReadyCompleter.future.timeout(
+          const Duration(milliseconds: 500),
+          onTimeout: () => null,
         );
-        var degradedAny = false;
+        if (dpPort != null && dpPort > 0 && !_cancelled && !peerCancelled) {
+          final targetHost = links.first.remoteHost ?? '127.0.0.1';
+          final streamCount = links.length == 1 ? 4 : links.length.clamp(2, 8);
+          final perStreamInflight =
+              (maxInFlightBytes ~/ (streamCount * manifest.chunkSize)).clamp(2, 16);
+          final shouldTryCompress =
+              autoCompress &&
+              ChunkDiskIO.isCompressible(
+                manifest.fileName,
+                estThroughputMbps: estimatedMaxMbps ?? 25.0,
+              );
+          Uint8List? initBm;
+          if (ackedSet.isNotEmpty) {
+            final bm = ChunkBitmask(manifest.totalChunks);
+            for (final idx in ackedSet) {
+              bm.set(idx);
+            }
+            initBm = bm.toBytes();
+          }
+          dpSendHandle = DirectShareFfi.instance.tryStartDpSender(
+            srcPath: file.path,
+            host: targetHost,
+            port: dpPort,
+            fileSize: manifest.sizeBytes,
+            chunkSize: manifest.chunkSize,
+            totalChunks: manifest.totalChunks,
+            sessionKey: sessionCrypto!.sessionKeyBytes,
+            encryptChunks: encryptChunks,
+            autoCompress: shouldTryCompress,
+            initialBitmask: initBm,
+            streamCount: streamCount,
+            perStreamInflight: perStreamInflight,
+          );
+          if (dpSendHandle != 0) {
+            final probe = DirectShareFfi.instance.pollDpStats(dpSendHandle);
+            if (probe != null &&
+                probe.state == DpStats.stateFailed &&
+                probe.errorCode == 10) {
+              // Receiver dpPort unreachable (e.g. firewall / unforwarded adb reverse) — fall back seamlessly.
+              DirectShareFfi.instance.freeDp(dpSendHandle);
+              dpSendHandle = 0;
+            }
+          }
+        }
+      }
+
+      if (dpSendHandle != 0) {
+        try {
+          while (!_cancelled && !peerCancelled) {
+            final st = DirectShareFfi.instance.pollDpStats(dpSendHandle);
+            if (st == null) {
+              fatalError = 'Rust data plane status unavailable.';
+              break;
+            }
+            exactAckedBytes = st.bytesDone;
+            dpCompletedChunks = st.chunksDone;
+            dpRetries = st.retries;
+            if (st.state == DpStats.stateCompleted) {
+              dpCompleted = true;
+              break;
+            }
+            if (st.state == DpStats.stateCancelled) {
+              peerCancelled = true;
+              break;
+            }
+            if (st.state == DpStats.stateFailed) {
+              fatalError = 'Rust data plane failed (code ${st.errorCode}).';
+              break;
+            }
+            emit(
+              st.state == DpStats.statePaused
+                  ? TransferState.paused
+                  : TransferState.transferring,
+            );
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+        } finally {
+          final h = dpSendHandle;
+          dpSendHandle = 0;
+          if (h != 0) DirectShareFfi.instance.freeDp(h);
+        }
+      } else {
+        dartDataActive = true;
+        final startActivityMs = DateTime.now().millisecondsSinceEpoch;
         for (final l in _links.values) {
-          if (!l.isConnected) continue;
-          final silentMs = nowMs - (lastLinkActivityMs[l.id] ?? startActivityMs);
-          if (healthyPeerExists && silentMs >= 4000) {
-            scheduler.updateLinkState(l.id, LinkState.degraded);
-            degradedAny = true;
-            continue;
-          }
-          try {
-            await sendEncrypted(l, FrameType.ping, ts);
-          } catch (_) {
-            scheduler.updateLinkState(l.id, LinkState.degraded);
-            degradedAny = true;
-          }
+          lastLinkActivityMs[l.id] = startActivityMs;
         }
-        if (degradedAny) {
-          unawaited(pump());
-        }
-      });
+        _schedulerTimer = Timer.periodic(
+          const Duration(milliseconds: 200),
+          (_) => pump(),
+        );
+        _pingTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          final ts = Uint8List(8);
+          ByteData.sublistView(ts).setInt64(0, nowMs);
+          final healthyPeerExists = _links.values.any(
+            (l) =>
+                l.isConnected &&
+                (nowMs - (lastLinkActivityMs[l.id] ?? startActivityMs)) < 2500,
+          );
+          var degradedAny = false;
+          for (final l in _links.values) {
+            if (!l.isConnected) continue;
+            final silentMs = nowMs - (lastLinkActivityMs[l.id] ?? startActivityMs);
+            if (healthyPeerExists && silentMs >= 4000) {
+              scheduler.updateLinkState(l.id, LinkState.degraded);
+              degradedAny = true;
+              continue;
+            }
+            try {
+              await sendEncrypted(l, FrameType.ping, ts);
+            } catch (_) {
+              scheduler.updateLinkState(l.id, LinkState.degraded);
+              degradedAny = true;
+            }
+          }
+          if (degradedAny) {
+            unawaited(pump());
+          }
+        });
 
-      await pump();
-      await completer.future;
+        await pump();
+        await completer.future;
+      }
 
+      final sendDoneOk = dpCompleted || scheduler.isComplete;
       var finalAckOk = true;
-      if (!_cancelled && !peerCancelled && !declined && scheduler.isComplete) {
+      if (!_cancelled && !peerCancelled && !declined && sendDoneOk) {
         for (final l in _links.values) {
           if (l.isConnected) {
             try {
@@ -666,7 +800,7 @@ class MultiPathEngine {
           ? TransferState.cancelled
           : declined
           ? TransferState.declined
-          : (fatalError != null || !scheduler.isComplete || !finalAckOk)
+          : (fatalError != null || !sendDoneOk || !finalAckOk)
           ? TransferState.failed
           : TransferState.completed;
       final finalSnap = TransferSnapshot(
@@ -676,11 +810,11 @@ class MultiPathEngine {
         transferredBytes: finalState == TransferState.completed
             ? manifest.sizeBytes
             : ackedBytes(),
-        completedChunks: scheduler.completedCount,
+        completedChunks: dpCompleted ? dpCompletedChunks : scheduler.completedCount,
         totalChunks: manifest.totalChunks,
         aggregateSpeedBps: currentSendBps() > 0 ? currentSendBps() : peakSendBps,
         hedgedChunks: scheduler.hedgedCount,
-        retriedChunks: scheduler.retriedCount,
+        retriedChunks: dpRetries + scheduler.retriedCount,
         links: scheduler.metrics,
         pairingPin: sessionCrypto?.pairingPin,
         error: fatalError ??
@@ -698,8 +832,14 @@ class MultiPathEngine {
       }
       _subs.clear();
       _links.clear();
+      if (ioTailByLink.isNotEmpty) {
+        await Future.wait(ioTailByLink.values);
+        ioTailByLink.clear();
+      }
       for (final h in rafByLink.values) {
-        await h.close();
+        try {
+          await h.close();
+        } catch (_) {}
       }
       rafByLink.clear();
     }
@@ -733,6 +873,9 @@ class MultiPathEngine {
     var declined = false;
     var peerCancelled = false;
     var turboMode = false;
+    var peerSupportsDp = false;
+    var dpRecvHandle = 0;
+    Timer? dpPollTimer;
     var receivedBytes = 0;
     var lastRecvMs = DateTime.now().millisecondsSinceEpoch;
     var lastRecvEmitMs = 0;
@@ -826,11 +969,13 @@ class MultiPathEngine {
       }
     };
     _forceCancel = () {
+      if (dpRecvHandle != 0) DirectShareFfi.instance.cancelDp(dpRecvHandle);
       if (!manifestReady.isCompleted) manifestReady.complete();
       if (!doneCompleter.isCompleted) doneCompleter.complete();
       emit(TransferState.cancelled, error: 'Transfer cancelled.');
     };
     _onPausedChanged = () {
+      if (dpRecvHandle != 0) DirectShareFfi.instance.pauseDp(dpRecvHandle, _paused);
       lastRecvMs = DateTime.now().millisecondsSinceEpoch;
       emit(_paused ? TransferState.paused : TransferState.transferring);
     };
@@ -845,6 +990,8 @@ class MultiPathEngine {
                 jsonDecode(utf8.decode(frame.payload)) as Map<String, dynamic>;
             final remotePub = base64Decode(helloMap['pub'] as String);
             turboMode = helloMap['turbo'] == true;
+            peerSupportsDp =
+                helloMap['dp'] == 1 && DirectShareFfi.instance.hasDataPlane;
             final kp = await TransferCrypto.generateKeyPair();
             sessionCrypto = await TransferCrypto.derive(
               localPair: kp,
@@ -860,6 +1007,7 @@ class MultiPathEngine {
                   jsonEncode({
                     'v': TransferFrame.version,
                     'pub': base64Encode(localPub),
+                    'dp': DirectShareFfi.instance.hasDataPlane ? 1 : 0,
                     'codecs': [
                       'raw',
                       'zlib',
@@ -889,15 +1037,18 @@ class MultiPathEngine {
           }
           if (frame.type == FrameType.pause) {
             _paused = true;
+            if (dpRecvHandle != 0) DirectShareFfi.instance.pauseDp(dpRecvHandle, true);
             emit(TransferState.paused);
             return;
           } else if (frame.type == FrameType.resume) {
             _paused = false;
+            if (dpRecvHandle != 0) DirectShareFfi.instance.pauseDp(dpRecvHandle, false);
             lastRecvMs = DateTime.now().millisecondsSinceEpoch;
             emit(TransferState.transferring);
             return;
           } else if (frame.type == FrameType.cancel) {
             peerCancelled = true;
+            if (dpRecvHandle != 0) DirectShareFfi.instance.cancelDp(dpRecvHandle);
             if (!manifestReady.isCompleted) manifestReady.complete();
             if (!doneCompleter.isCompleted) doneCompleter.complete();
             return;
@@ -956,8 +1107,78 @@ class MultiPathEngine {
                 checkpointFile = File('${outputFile!.path}.vaulty-xfer');
                 bitmask = ChunkBitmask(incoming.totalChunks);
               }
-              raf = await outputFile!.open(mode: FileMode.writeOnlyAppend);
-              await raf!.truncate(incoming.sizeBytes);
+              // Fast path: start zero-copy multi-threaded Rust data-plane receiver for stream:fast transfers.
+              final canUseDp =
+                  peerSupportsDp &&
+                  incoming.wholeFileSha256 == 'stream:fast' &&
+                  incoming.totalChunks > 0 &&
+                  sessionCrypto != null;
+              if (canUseDp) {
+                final dpRes = DirectShareFfi.instance.tryStartDpReceiver(
+                  destPath: outputFile!.path,
+                  fileSize: incoming.sizeBytes,
+                  chunkSize: incoming.chunkSize,
+                  totalChunks: incoming.totalChunks,
+                  sessionKey: sessionCrypto!.sessionKeyBytes,
+                  encryptChunks: !turboMode,
+                  initialBitmask: bitmask!.completedCount > 0
+                      ? bitmask!.toBytes()
+                      : null,
+                );
+                if (dpRes != null) {
+                  dpRecvHandle = dpRes.$1;
+                  final dpPort = dpRes.$2;
+                  await sendEncrypted(
+                    link,
+                    FrameType.dpReady,
+                    Uint8List.fromList(
+                      utf8.encode(jsonEncode({'port': dpPort, 'streams': 4})),
+                    ),
+                  );
+                  dpPollTimer = Timer.periodic(
+                    const Duration(milliseconds: 12),
+                    (_) {
+                      if (dpRecvHandle == 0 || doneCompleter.isCompleted) return;
+                      final st = DirectShareFfi.instance.pollDpStats(dpRecvHandle);
+                      if (st == null) return;
+                      if (st.bytesDone > receivedBytes) {
+                        receivedBytes = st.bytesDone;
+                        lastRecvMs = DateTime.now().millisecondsSinceEpoch;
+                      }
+                      if (st.state == DpStats.stateCompleted) {
+                        final bmBytes = DirectShareFfi.instance.copyDpBitmask(
+                          dpRecvHandle,
+                          incoming.totalChunks,
+                        );
+                        if (bmBytes != null) {
+                          bitmask = ChunkBitmask.fromBytes(
+                            incoming.totalChunks,
+                            bmBytes,
+                          );
+                        }
+                        if (!doneCompleter.isCompleted) doneCompleter.complete();
+                      } else if (st.state == DpStats.stateCancelled) {
+                        peerCancelled = true;
+                        if (!doneCompleter.isCompleted) doneCompleter.complete();
+                      } else if (st.state == DpStats.stateFailed) {
+                        recvError = 'Rust data plane receive error (${st.errorCode}).';
+                        if (!doneCompleter.isCompleted) doneCompleter.complete();
+                      } else {
+                        emit(
+                          st.state == DpStats.statePaused
+                              ? TransferState.paused
+                              : TransferState.transferring,
+                        );
+                      }
+                    },
+                  );
+                }
+              }
+
+              if (dpRecvHandle == 0) {
+                raf = await outputFile!.open(mode: FileMode.writeOnlyAppend);
+                await raf!.truncate(incoming.sizeBytes);
+              }
               lastRecvMs = DateTime.now().millisecondsSinceEpoch;
               speedSw.reset();
               speedSw.start();
@@ -972,9 +1193,28 @@ class MultiPathEngine {
           } else if (frame.type == FrameType.chunk ||
               frame.type == FrameType.compressedChunk) {
             await manifestReady.future;
-            if (declined || manifest == null || bitmask == null || raf == null) {
+            if (declined || manifest == null || bitmask == null) {
               return;
             }
+            // Sender fell back from Rust dpPort to Dart control links — switch seamlessly!
+            if (raf == null && dpRecvHandle != 0) {
+              dpPollTimer?.cancel();
+              dpPollTimer = null;
+              final h = dpRecvHandle;
+              dpRecvHandle = 0;
+              final bmBytes = DirectShareFfi.instance.copyDpBitmask(
+                h,
+                manifest!.totalChunks,
+              );
+              if (bmBytes != null) {
+                bitmask = ChunkBitmask.fromBytes(manifest!.totalChunks, bmBytes);
+              }
+              DirectShareFfi.instance.cancelDp(h);
+              DirectShareFfi.instance.freeDp(h);
+              raf = await outputFile!.open(mode: FileMode.writeOnlyAppend);
+              await raf!.truncate(manifest!.sizeBytes);
+            }
+            if (raf == null) return;
             final isStreamHash = manifest!.wholeFileSha256 == 'stream:fast';
             final isCompressed = frame.type == FrameType.compressedChunk;
             final int index;
@@ -1263,6 +1503,13 @@ class MultiPathEngine {
       onSnapshot?.call(result);
       return result;
     } finally {
+      dpPollTimer?.cancel();
+      dpPollTimer = null;
+      if (dpRecvHandle != 0) {
+        final h = dpRecvHandle;
+        dpRecvHandle = 0;
+        DirectShareFfi.instance.freeDp(h);
+      }
       _controlSender = null;
       _forceCancel = null;
       _onPausedChanged = null;

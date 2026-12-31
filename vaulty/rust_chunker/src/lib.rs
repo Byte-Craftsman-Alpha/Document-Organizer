@@ -19,6 +19,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::raw::c_char;
 use std::slice;
 
+pub mod dataplane;
+
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 const IO_BUF_BYTES: usize = 256 * 1024;

@@ -21,6 +21,9 @@ class TransferCrypto {
   final Uint8List _rawKey;
   final String pairingPin;
 
+  /// Copy of the 32-byte HKDF-derived session key for local native Rust data-plane FFI.
+  Uint8List get sessionKeyBytes => Uint8List.fromList(_rawKey);
+
   static Future<SimpleKeyPair> generateKeyPair() => _x25519.newKeyPair();
 
   static Future<Uint8List> exportPublicKey(SimpleKeyPair pair) async {

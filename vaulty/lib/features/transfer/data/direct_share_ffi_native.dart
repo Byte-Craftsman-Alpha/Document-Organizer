@@ -218,6 +218,153 @@ typedef _VaultyAes256GcmOpenDart = int Function(
   int outCap,
 );
 
+/// C-ABI snapshot struct matching Rust `dataplane::DpStats`.
+final class DpStatsStruct extends ffi.Struct {
+  @ffi.Uint64()
+  external int state;
+  @ffi.Uint64()
+  external int bytesDone;
+  @ffi.Uint64()
+  external int chunksDone;
+  @ffi.Uint64()
+  external int wireBytes;
+  @ffi.Uint64()
+  external int compressedChunks;
+  @ffi.Uint64()
+  external int rawChunks;
+  @ffi.Uint64()
+  external int retries;
+  @ffi.Uint64()
+  external int errorCode;
+}
+
+/// Dart snapshot of an active Rust data-plane transfer session.
+class DpStats {
+  const DpStats({
+    required this.state,
+    required this.bytesDone,
+    required this.chunksDone,
+    required this.wireBytes,
+    required this.compressedChunks,
+    required this.rawChunks,
+    required this.retries,
+    required this.errorCode,
+  });
+
+  static const int stateRunning = 0;
+  static const int statePaused = 1;
+  static const int stateCompleted = 2;
+  static const int stateCancelled = 3;
+  static const int stateFailed = 4;
+
+  final int state;
+  final int bytesDone;
+  final int chunksDone;
+  final int wireBytes;
+  final int compressedChunks;
+  final int rawChunks;
+  final int retries;
+  final int errorCode;
+}
+
+typedef _VaultyDpCapsNative = ffi.Uint32 Function();
+typedef _VaultyDpCapsDart = int Function();
+
+typedef _VaultyDpRecvStartNative = ffi.Pointer<ffi.Void> Function(
+  ffi.Pointer<Utf8> destPathPtr,
+  ffi.Uint64 fileSize,
+  ffi.Size chunkSize,
+  ffi.Size totalChunks,
+  ffi.Pointer<ffi.Uint8> sessionKeyPtr,
+  ffi.Int32 encryptChunks,
+  ffi.Pointer<ffi.Uint8> initBmPtr,
+  ffi.Size initBmLen,
+  ffi.Uint32 maxStreams,
+  ffi.Int32 socketBufBytes,
+  ffi.Pointer<ffi.Uint16> outPortPtr,
+);
+typedef _VaultyDpRecvStartDart = ffi.Pointer<ffi.Void> Function(
+  ffi.Pointer<Utf8> destPathPtr,
+  int fileSize,
+  int chunkSize,
+  int totalChunks,
+  ffi.Pointer<ffi.Uint8> sessionKeyPtr,
+  int encryptChunks,
+  ffi.Pointer<ffi.Uint8> initBmPtr,
+  int initBmLen,
+  int maxStreams,
+  int socketBufBytes,
+  ffi.Pointer<ffi.Uint16> outPortPtr,
+);
+
+typedef _VaultyDpSendStartNative = ffi.Pointer<ffi.Void> Function(
+  ffi.Pointer<Utf8> srcPathPtr,
+  ffi.Pointer<Utf8> hostPtr,
+  ffi.Uint16 port,
+  ffi.Uint64 fileSize,
+  ffi.Size chunkSize,
+  ffi.Size totalChunks,
+  ffi.Pointer<ffi.Uint8> sessionKeyPtr,
+  ffi.Int32 encryptChunks,
+  ffi.Int32 autoCompress,
+  ffi.Pointer<ffi.Uint8> initBmPtr,
+  ffi.Size initBmLen,
+  ffi.Uint32 streamCount,
+  ffi.Uint32 perStreamInflight,
+  ffi.Int32 socketBufBytes,
+);
+typedef _VaultyDpSendStartDart = ffi.Pointer<ffi.Void> Function(
+  ffi.Pointer<Utf8> srcPathPtr,
+  ffi.Pointer<Utf8> hostPtr,
+  int port,
+  int fileSize,
+  int chunkSize,
+  int totalChunks,
+  ffi.Pointer<ffi.Uint8> sessionKeyPtr,
+  int encryptChunks,
+  int autoCompress,
+  ffi.Pointer<ffi.Uint8> initBmPtr,
+  int initBmLen,
+  int streamCount,
+  int perStreamInflight,
+  int socketBufBytes,
+);
+
+typedef _VaultyDpStatusNative = ffi.Int32 Function(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<DpStatsStruct> out,
+);
+typedef _VaultyDpStatusDart = int Function(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<DpStatsStruct> out,
+);
+
+typedef _VaultyDpPauseNative = ffi.Int32 Function(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Int32 paused,
+);
+typedef _VaultyDpPauseDart = int Function(
+  ffi.Pointer<ffi.Void> handle,
+  int paused,
+);
+
+typedef _VaultyDpCancelNative = ffi.Int32 Function(ffi.Pointer<ffi.Void> handle);
+typedef _VaultyDpCancelDart = int Function(ffi.Pointer<ffi.Void> handle);
+
+typedef _VaultyDpCopyBmNative = ffi.Int32 Function(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Uint8> outPtr,
+  ffi.Size outLen,
+);
+typedef _VaultyDpCopyBmDart = int Function(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Uint8> outPtr,
+  int outLen,
+);
+
+typedef _VaultyDpFreeNative = ffi.Void Function(ffi.Pointer<ffi.Void> handle);
+typedef _VaultyDpFreeDart = void Function(ffi.Pointer<ffi.Void> handle);
+
 /// Pure-Dart `dart:ffi` bridge (CLI AOT & Flutter safe — zero Flutter imports)
 /// to Vaulty's compiled Rust background libraries:
 /// - `direct_share_core` (protocol, adaptive chunking, entropy probe, pure-Rust LZ4 codec, fused hash+compress/decompress)
@@ -315,6 +462,46 @@ class DirectShareFfi {
           ? _chunkerLib!.lookupFunction<_VaultyAes256GcmOpenNative, _VaultyAes256GcmOpenDart>(
               'vaulty_aes256_gcm_open',
             )
+          : null,
+      _dpCaps = _chunkerLib?.providesSymbol('vaulty_dp_capabilities') == true
+          ? _chunkerLib!.lookupFunction<_VaultyDpCapsNative, _VaultyDpCapsDart>(
+              'vaulty_dp_capabilities',
+            )
+          : null,
+      _dpRecvStart = _chunkerLib?.providesSymbol('vaulty_dp_recv_start') == true
+          ? _chunkerLib!.lookupFunction<_VaultyDpRecvStartNative, _VaultyDpRecvStartDart>(
+              'vaulty_dp_recv_start',
+            )
+          : null,
+      _dpSendStart = _chunkerLib?.providesSymbol('vaulty_dp_send_start') == true
+          ? _chunkerLib!.lookupFunction<_VaultyDpSendStartNative, _VaultyDpSendStartDart>(
+              'vaulty_dp_send_start',
+            )
+          : null,
+      _dpStatus = _chunkerLib?.providesSymbol('vaulty_dp_status') == true
+          ? _chunkerLib!.lookupFunction<_VaultyDpStatusNative, _VaultyDpStatusDart>(
+              'vaulty_dp_status',
+            )
+          : null,
+      _dpPause = _chunkerLib?.providesSymbol('vaulty_dp_pause') == true
+          ? _chunkerLib!.lookupFunction<_VaultyDpPauseNative, _VaultyDpPauseDart>(
+              'vaulty_dp_pause',
+            )
+          : null,
+      _dpCancel = _chunkerLib?.providesSymbol('vaulty_dp_cancel') == true
+          ? _chunkerLib!.lookupFunction<_VaultyDpCancelNative, _VaultyDpCancelDart>(
+              'vaulty_dp_cancel',
+            )
+          : null,
+      _dpCopyBm = _chunkerLib?.providesSymbol('vaulty_dp_copy_bitmask') == true
+          ? _chunkerLib!.lookupFunction<_VaultyDpCopyBmNative, _VaultyDpCopyBmDart>(
+              'vaulty_dp_copy_bitmask',
+            )
+          : null,
+      _dpFree = _chunkerLib?.providesSymbol('vaulty_dp_free') == true
+          ? _chunkerLib!.lookupFunction<_VaultyDpFreeNative, _VaultyDpFreeDart>(
+              'vaulty_dp_free',
+            )
           : null;
 
   final ffi.DynamicLibrary? _coreLib;
@@ -339,6 +526,14 @@ class DirectShareFfi {
   final _VaultyAes256GcmSealDart? _aesSeal;
   final _VaultyAes256GcmSealPartsDart? _aesSealParts;
   final _VaultyAes256GcmOpenDart? _aesOpen;
+  final _VaultyDpCapsDart? _dpCaps;
+  final _VaultyDpRecvStartDart? _dpRecvStart;
+  final _VaultyDpSendStartDart? _dpSendStart;
+  final _VaultyDpStatusDart? _dpStatus;
+  final _VaultyDpPauseDart? _dpPause;
+  final _VaultyDpCancelDart? _dpCancel;
+  final _VaultyDpCopyBmDart? _dpCopyBm;
+  final _VaultyDpFreeDart? _dpFree;
 
   // Reusable native scratch buffers (Dart isolates are single-threaded, so zero locking).
   ffi.Pointer<ffi.Uint8> _inBuf = ffi.nullptr;
@@ -354,6 +549,10 @@ class DirectShareFfi {
   final ffi.Pointer<ffi.Uint64> _hashOut = malloc.allocate<ffi.Uint64>(
     ffi.sizeOf<ffi.Uint64>(),
   );
+  final ffi.Pointer<ffi.Uint16> _portOut = malloc.allocate<ffi.Uint16>(
+    ffi.sizeOf<ffi.Uint16>(),
+  );
+  final ffi.Pointer<DpStatsStruct> _statsOut = calloc<DpStatsStruct>();
 
   ffi.Pointer<ffi.Uint8> _ensurePrefix(int need) {
     if (_prefixCap < need) {
@@ -397,6 +596,14 @@ class DirectShareFfi {
   bool get hasLz4 => _hashAndLz4Compress != null && _lz4DecompressAndHash != null;
   bool get hasAesGcm => _aesSeal != null && _aesOpen != null;
   bool get hasSha256 => _sha256 != null;
+  bool get hasDataPlane =>
+      _dpRecvStart != null &&
+      _dpSendStart != null &&
+      _dpStatus != null &&
+      _dpFree != null;
+  int dpCapabilities() => _dpCaps?.call() ?? 0;
+  bool get hasHwAes => (dpCapabilities() & 2) != 0;
+  bool get hasHwSha256 => (dpCapabilities() & 4) != 0;
   bool get isFullyAccelerated => isNativeLoaded && isChunkerLoaded;
 
   static List<String> _candidates(String baseName) {
@@ -750,5 +957,163 @@ class DirectShareFfi {
     if (n != ptLen) return null;
     if (ptLen == 0) return Uint8List(0);
     return Uint8List.fromList(outPtr.asTypedList(ptLen));
+  }
+
+  /// Starts the zero-copy multi-threaded Rust data-plane receiver.
+  /// Returns `(handleAddress, listeningPort)`, or `null` if unavailable/failed.
+  (int handle, int port)? tryStartDpReceiver({
+    required String destPath,
+    required int fileSize,
+    required int chunkSize,
+    required int totalChunks,
+    required Uint8List sessionKey,
+    required bool encryptChunks,
+    Uint8List? initialBitmask,
+    int maxStreams = 16,
+    int? socketBufBytes,
+  }) {
+    final fn = _dpRecvStart;
+    if (fn == null || sessionKey.length != 32 || totalChunks <= 0) return null;
+    final pathPtr = destPath.toNativeUtf8();
+    final bm = initialBitmask;
+    final bmPtr = (bm != null && bm.isNotEmpty)
+        ? malloc.allocate<ffi.Uint8>(bm.length)
+        : ffi.nullptr.cast<ffi.Uint8>();
+    try {
+      _keyBuf.asTypedList(32).setRange(0, 32, sessionKey);
+      if (bm != null && bm.isNotEmpty) {
+        bmPtr.asTypedList(bm.length).setRange(0, bm.length, bm);
+      }
+      _portOut.value = 0;
+      final bufBytes = socketBufBytes ??
+          (Platform.isAndroid ? 2 * 1024 * 1024 : 4 * 1024 * 1024);
+      final handle = fn(
+        pathPtr,
+        fileSize,
+        chunkSize,
+        totalChunks,
+        _keyBuf,
+        encryptChunks ? 1 : 0,
+        bmPtr,
+        bm?.length ?? 0,
+        maxStreams,
+        bufBytes,
+        _portOut,
+      );
+      if (handle == ffi.nullptr || _portOut.value == 0) {
+        if (handle != ffi.nullptr) _dpFree?.call(handle);
+        return null;
+      }
+      return (handle.address, _portOut.value);
+    } finally {
+      malloc.free(pathPtr);
+      if (bmPtr != ffi.nullptr) malloc.free(bmPtr);
+    }
+  }
+
+  /// Starts the zero-copy multi-threaded Rust data-plane sender.
+  /// Returns handle address (`0` on failure).
+  int tryStartDpSender({
+    required String srcPath,
+    required String host,
+    required int port,
+    required int fileSize,
+    required int chunkSize,
+    required int totalChunks,
+    required Uint8List sessionKey,
+    required bool encryptChunks,
+    required bool autoCompress,
+    Uint8List? initialBitmask,
+    int streamCount = 4,
+    int perStreamInflight = 2,
+    int? socketBufBytes,
+  }) {
+    final fn = _dpSendStart;
+    if (fn == null || sessionKey.length != 32 || totalChunks <= 0 || port <= 0) {
+      return 0;
+    }
+    final pathPtr = srcPath.toNativeUtf8();
+    final hostPtr = host.toNativeUtf8();
+    final bm = initialBitmask;
+    final bmPtr = (bm != null && bm.isNotEmpty)
+        ? malloc.allocate<ffi.Uint8>(bm.length)
+        : ffi.nullptr.cast<ffi.Uint8>();
+    try {
+      _keyBuf.asTypedList(32).setRange(0, 32, sessionKey);
+      if (bm != null && bm.isNotEmpty) {
+        bmPtr.asTypedList(bm.length).setRange(0, bm.length, bm);
+      }
+      final bufBytes = socketBufBytes ??
+          (Platform.isAndroid ? 2 * 1024 * 1024 : 4 * 1024 * 1024);
+      final handle = fn(
+        pathPtr,
+        hostPtr,
+        port,
+        fileSize,
+        chunkSize,
+        totalChunks,
+        _keyBuf,
+        encryptChunks ? 1 : 0,
+        autoCompress ? 1 : 0,
+        bmPtr,
+        bm?.length ?? 0,
+        streamCount,
+        perStreamInflight,
+        bufBytes,
+      );
+      return handle == ffi.nullptr ? 0 : handle.address;
+    } finally {
+      malloc.free(pathPtr);
+      malloc.free(hostPtr);
+      if (bmPtr != ffi.nullptr) malloc.free(bmPtr);
+    }
+  }
+
+  DpStats? pollDpStats(int handleAddr) {
+    final fn = _dpStatus;
+    if (fn == null || handleAddr == 0) return null;
+    final res = fn(ffi.Pointer<ffi.Void>.fromAddress(handleAddr), _statsOut);
+    if (res != 0) return null;
+    final s = _statsOut.ref;
+    return DpStats(
+      state: s.state,
+      bytesDone: s.bytesDone,
+      chunksDone: s.chunksDone,
+      wireBytes: s.wireBytes,
+      compressedChunks: s.compressedChunks,
+      rawChunks: s.rawChunks,
+      retries: s.retries,
+      errorCode: s.errorCode,
+    );
+  }
+
+  void pauseDp(int handleAddr, bool paused) {
+    if (handleAddr == 0) return;
+    _dpPause?.call(ffi.Pointer<ffi.Void>.fromAddress(handleAddr), paused ? 1 : 0);
+  }
+
+  void cancelDp(int handleAddr) {
+    if (handleAddr == 0) return;
+    _dpCancel?.call(ffi.Pointer<ffi.Void>.fromAddress(handleAddr));
+  }
+
+  Uint8List? copyDpBitmask(int handleAddr, int totalChunks) {
+    final fn = _dpCopyBm;
+    if (fn == null || handleAddr == 0 || totalChunks <= 0) return null;
+    final byteLen = (totalChunks + 7) >> 3;
+    final outPtr = malloc.allocate<ffi.Uint8>(byteLen);
+    try {
+      if (fn(ffi.Pointer<ffi.Void>.fromAddress(handleAddr), outPtr, byteLen) != 0) {
+        return null;
+      }
+      return Uint8List.fromList(outPtr.asTypedList(byteLen));
+    } finally {
+      malloc.free(outPtr);
+    }
+  }
+
+  void freeDp(int handleAddr) {
+    if (handleAddr == 0) return;
+    _dpFree?.call(ffi.Pointer<ffi.Void>.fromAddress(handleAddr));
   }
 }

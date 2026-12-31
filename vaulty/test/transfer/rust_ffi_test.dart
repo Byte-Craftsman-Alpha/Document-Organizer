@@ -50,6 +50,7 @@ void main() {
       expect(ffi.hasLz4, isTrue);
       expect(ffi.hasAesGcm, isTrue);
       expect(ffi.hasSha256, isTrue);
+      expect(ffi.hasDataPlane, isTrue);
       expect(ffi.isFullyAccelerated, isTrue);
     }
 

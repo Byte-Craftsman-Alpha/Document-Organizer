@@ -9,6 +9,7 @@ abstract class TransferLink {
   int get id;
   TransferMedium get medium;
   bool get isConnected;
+  String? get remoteHost => null;
   Stream<TransferFrame> get frames;
   Future<void> sendFrame(TransferFrame frame);
 
@@ -101,6 +102,15 @@ class TcpTransferLink implements TransferLink {
 
   @override
   bool get isConnected => _connected;
+
+  @override
+  String? get remoteHost {
+    try {
+      return _socket.remoteAddress.address;
+    } catch (_) {
+      return null;
+    }
+  }
 
   @override
   Stream<TransferFrame> get frames => _controller.stream;

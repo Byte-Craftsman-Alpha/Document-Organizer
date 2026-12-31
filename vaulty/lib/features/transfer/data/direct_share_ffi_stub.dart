@@ -1,5 +1,33 @@
 import 'dart:typed_data';
 
+class DpStats {
+  const DpStats({
+    required this.state,
+    required this.bytesDone,
+    required this.chunksDone,
+    required this.wireBytes,
+    required this.compressedChunks,
+    required this.rawChunks,
+    required this.retries,
+    required this.errorCode,
+  });
+
+  static const int stateRunning = 0;
+  static const int statePaused = 1;
+  static const int stateCompleted = 2;
+  static const int stateCancelled = 3;
+  static const int stateFailed = 4;
+
+  final int state;
+  final int bytesDone;
+  final int chunksDone;
+  final int wireBytes;
+  final int compressedChunks;
+  final int rawChunks;
+  final int retries;
+  final int errorCode;
+}
+
 /// Web-safe stub for `DirectShareFfi` (where `dart:ffi` is unavailable).
 class DirectShareFfi {
   DirectShareFfi._();
@@ -11,6 +39,10 @@ class DirectShareFfi {
   bool get hasLz4 => false;
   bool get hasAesGcm => false;
   bool get hasSha256 => false;
+  bool get hasDataPlane => false;
+  int dpCapabilities() => 0;
+  bool get hasHwAes => false;
+  bool get hasHwSha256 => false;
   bool get isFullyAccelerated => false;
 
   int protocolVersion() => 1;
@@ -88,4 +120,38 @@ class DirectShareFfi {
     required int frameTypeCode,
     required Uint8List ciphertextWithTag,
   }) => null;
+
+  (int handle, int port)? tryStartDpReceiver({
+    required String destPath,
+    required int fileSize,
+    required int chunkSize,
+    required int totalChunks,
+    required Uint8List sessionKey,
+    required bool encryptChunks,
+    Uint8List? initialBitmask,
+    int maxStreams = 16,
+    int? socketBufBytes,
+  }) => null;
+
+  int tryStartDpSender({
+    required String srcPath,
+    required String host,
+    required int port,
+    required int fileSize,
+    required int chunkSize,
+    required int totalChunks,
+    required Uint8List sessionKey,
+    required bool encryptChunks,
+    required bool autoCompress,
+    Uint8List? initialBitmask,
+    int streamCount = 4,
+    int perStreamInflight = 2,
+    int? socketBufBytes,
+  }) => 0;
+
+  DpStats? pollDpStats(int handleAddr) => null;
+  void pauseDp(int handleAddr, bool paused) {}
+  void cancelDp(int handleAddr) {}
+  Uint8List? copyDpBitmask(int handleAddr, int totalChunks) => null;
+  void freeDp(int handleAddr) {}
 }
