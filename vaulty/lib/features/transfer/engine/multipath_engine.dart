@@ -95,7 +95,9 @@ class MultiPathEngine {
     required List<TransferLink> links,
     TransferCrypto? crypto,
     bool enableEncryption = false,
-    int maxInFlightBytes = 8 * 1024 * 1024,
+    bool encryptChunks = true,
+    bool autoCompress = false,
+    int maxInFlightBytes = 16 * 1024 * 1024,
     bool fastHash = true,
     bool streamHash = true,
     bool waitForApproval = false,
@@ -217,7 +219,12 @@ class MultiPathEngine {
       final useRaw =
           type == FrameType.hello ||
           type == FrameType.pairOk ||
-          sessionCrypto == null;
+          sessionCrypto == null ||
+          (!encryptChunks &&
+              (type == FrameType.chunk ||
+                  type == FrameType.compressedChunk ||
+                  type == FrameType.ack ||
+                  type == FrameType.nack));
       final payload = useRaw
           ? plaintext
           : await sessionCrypto!.seal(
@@ -280,19 +287,28 @@ class MultiPathEngine {
             final handle = await handleFor(d.linkId);
             return ChunkDiskIO.readChunk(handle, manifest, d.chunkIndex);
           });
+          final shouldTryCompress =
+              autoCompress && ChunkDiskIO.isCompressible(manifest.fileName);
+          final (wireData, compressed) = shouldTryCompress
+              ? ChunkDiskIO.maybeCompress(data)
+              : (data, false);
           final body = useStreamHash
               ? ChunkCodec.encodeChunkWithHash(
                   d.chunkIndex,
                   d.chunkIndex * manifest.chunkSize,
                   ChunkDiskIO.fastChunkHash(data),
-                  data,
+                  wireData,
                 )
               : ChunkCodec.encodeChunk(
                   d.chunkIndex,
                   d.chunkIndex * manifest.chunkSize,
-                  data,
+                  wireData,
                 );
-          await sendEncrypted(link, FrameType.chunk, body);
+          await sendEncrypted(
+            link,
+            compressed ? FrameType.compressedChunk : FrameType.chunk,
+            body,
+          );
         } catch (_) {
           scheduler.markFailed(d.chunkIndex, d.linkId);
         }
@@ -332,7 +348,13 @@ class MultiPathEngine {
                 if (!handshakeDone.isCompleted) handshakeDone.complete();
                 return;
               }
-              final plain = sessionCrypto == null
+              final plain = (frame.type == FrameType.chunk ||
+                      frame.type == FrameType.compressedChunk ||
+                      frame.type == FrameType.ack ||
+                      frame.type == FrameType.nack) &&
+                  !encryptChunks
+                  ? frame.payload
+                  : sessionCrypto == null
                   ? frame.payload
                   : await sessionCrypto!.open(
                       ciphertextWithTag: frame.payload,
@@ -428,6 +450,7 @@ class MultiPathEngine {
             'v': TransferFrame.version,
             'pub': base64Encode(pubBytes),
             'name': senderName ?? 'Vaulty Sender',
+            'turbo': !encryptChunks,
           }),
         );
         await sendEncrypted(links.first, FrameType.hello, Uint8List.fromList(hello));
@@ -577,6 +600,7 @@ class MultiPathEngine {
     final doneCompleter = Completer<void>();
     var declined = false;
     var peerCancelled = false;
+    var turboMode = false;
     var receivedBytes = 0;
     var lastRecvMs = DateTime.now().millisecondsSinceEpoch;
     String? recvError;
@@ -635,7 +659,12 @@ class MultiPathEngine {
       final useRaw =
           type == FrameType.hello ||
           type == FrameType.pairOk ||
-          sessionCrypto == null;
+          sessionCrypto == null ||
+          (turboMode &&
+              (type == FrameType.chunk ||
+                  type == FrameType.compressedChunk ||
+                  type == FrameType.ack ||
+                  type == FrameType.nack));
       final payload = useRaw
           ? plaintext
           : await sessionCrypto!.seal(
@@ -675,6 +704,7 @@ class MultiPathEngine {
             final helloMap =
                 jsonDecode(utf8.decode(frame.payload)) as Map<String, dynamic>;
             final remotePub = base64Decode(helloMap['pub'] as String);
+            turboMode = helloMap['turbo'] == true;
             final kp = await TransferCrypto.generateKeyPair();
             sessionCrypto = await TransferCrypto.derive(
               localPair: kp,
@@ -696,7 +726,12 @@ class MultiPathEngine {
             );
             return;
           }
-          final plain = sessionCrypto == null
+          final plain = (turboMode &&
+                  (frame.type == FrameType.chunk ||
+                      frame.type == FrameType.compressedChunk ||
+                      frame.type == FrameType.ack ||
+                      frame.type == FrameType.nack)) ||
+              sessionCrypto == null
               ? frame.payload
               : await sessionCrypto!.open(
                   ciphertextWithTag: frame.payload,
@@ -784,32 +819,35 @@ class MultiPathEngine {
                 emit(TransferState.transferring);
               }
             }
-          } else if (frame.type == FrameType.chunk) {
+          } else if (frame.type == FrameType.chunk ||
+              frame.type == FrameType.compressedChunk) {
             await manifestReady.future;
             if (declined || manifest == null || bitmask == null || raf == null) {
               return;
             }
             final isStreamHash = manifest!.wholeFileSha256 == 'stream:fast';
+            final isCompressed = frame.type == FrameType.compressedChunk;
             final int index;
             final int offset;
             final String expectedHash;
-            final Uint8List data;
+            final Uint8List rawWire;
             if (isStreamHash) {
               final decoded = ChunkCodec.decodeChunkWithHash(plain);
               index = decoded.$1;
               offset = decoded.$2;
               expectedHash = decoded.$3;
-              data = decoded.$4;
+              rawWire = decoded.$4;
             } else {
               final decoded = ChunkCodec.decodeChunk(plain);
               index = decoded.$1;
               offset = decoded.$2;
-              data = decoded.$3;
+              rawWire = decoded.$3;
               expectedHash =
                   (index >= 0 && index < manifest!.chunkHashes.length)
                       ? manifest!.chunkHashes[index]
                       : '';
             }
+            final data = isCompressed ? ChunkDiskIO.decompress(rawWire) : rawWire;
             if (index < 0 || index >= manifest!.totalChunks) {
               await sendEncrypted(
                 link,

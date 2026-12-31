@@ -489,4 +489,87 @@ void main() {
     expect(expired.isExpired, isTrue);
     expect(PairingToken.tryParse('https://example.com'), isNull);
   });
+
+  test('Turbo mode + autoCompress transfers compressible file losslessly with PIN', () async {
+    final dir = await Directory.systemTemp.createTemp('vaulty-turbo-');
+    try {
+      // Highly compressible 8 MB structured log/JSON payload.
+      final block = List.generate(4096, (i) => (i % 16) + 65);
+      final payload = Uint8List(8 * 1024 * 1024);
+      for (var off = 0; off < payload.length; off += block.length) {
+        payload.setRange(off, off + block.length, block);
+      }
+      final srcFile = File('${dir.path}/server.log');
+      await srcFile.writeAsBytes(payload);
+      final expectedHash = ChunkDiskIO.sha256Hex(payload);
+
+      final outDir = Directory('${dir.path}/out');
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final serverLinks = <TransferLink>[];
+      final clientLinks = <TransferLink>[];
+      MultiPathEngine? recvEngine;
+      Future<TransferSnapshot>? recvFuture;
+
+      final acceptSub = server.listen((sock) {
+        final link = TcpTransferLink(
+          id: serverLinks.length + 1,
+          medium: TransferMedium.usb,
+          socket: sock,
+        );
+        serverLinks.add(link);
+        if (recvEngine == null) {
+          recvEngine = MultiPathEngine();
+          recvFuture = recvEngine!.receiveFile(
+            outputDir: outDir,
+            links: [link],
+            enableEncryption: true,
+            onApprovalRequest: (_) async => true,
+          );
+        } else {
+          recvEngine!.attachReceiverLink(link);
+        }
+      });
+
+      for (var i = 1; i <= 4; i++) {
+        clientLinks.add(
+          await TcpTransferLink.connect(
+            id: i,
+            medium: TransferMedium.usb,
+            host: '127.0.0.1',
+            port: server.port,
+          ),
+        );
+      }
+
+      final sendSnap = await MultiPathEngine().sendFile(
+        file: srcFile,
+        links: clientLinks,
+        enableEncryption: true,
+        encryptChunks: false, // Turbo wire speed
+        autoCompress: true,
+        waitForApproval: true,
+        senderName: 'Zorin-OS',
+      );
+      final recvSnap = await recvFuture!;
+
+      expect(sendSnap.state, TransferState.completed);
+      expect(recvSnap.state, TransferState.completed);
+      expect(sendSnap.pairingPin, recvSnap.pairingPin);
+      expect(
+        await ChunkDiskIO.verifyWholeFile(
+          File('${outDir.path}/server.log'),
+          expectedHash,
+        ),
+        isTrue,
+      );
+
+      for (final l in [...clientLinks, ...serverLinks]) {
+        await l.close();
+      }
+      await acceptSub.cancel();
+      await server.close();
+    } finally {
+      await dir.delete(recursive: true);
+    }
+  });
 }

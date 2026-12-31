@@ -94,7 +94,11 @@ class TcpTransferLink implements TransferLink {
     final job = _writeTail.then((_) async {
       if (!_connected) return;
       _socket.add(encoded);
-      await _socket.flush();
+      // Do NOT await _socket.flush() per chunk on large transfers — flushing stalls
+      // the OS TCP send window and cuts multi-stream throughput dramatically.
+      if (encoded.length < 4096) {
+        await _socket.flush();
+      }
     });
     _writeTail = job.then((_) {}, onError: (Object _) {});
     return job;

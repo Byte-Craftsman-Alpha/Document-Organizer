@@ -14,7 +14,9 @@ class TransferConfig {
     this.bluetoothEnabled = false,
     this.parallelStreamsPerLink = 4,
     this.hedgingEnabled = true,
-    this.maxInFlightMb = 8,
+    this.maxInFlightMb = 16,
+    this.turboWireSpeed = true,
+    this.autoCompress = true,
   });
 
   final bool wifiEnabled;
@@ -24,6 +26,11 @@ class TransferConfig {
   final int parallelStreamsPerLink;
   final bool hedgingEnabled;
   final int maxInFlightMb;
+  /// Authenticates handshake/manifest with X25519 + AES-256-GCM + SAS PIN,
+  /// then streams checksum-verified chunks at full hardware wire speed.
+  final bool turboWireSpeed;
+  /// Adaptively compresses compressible chunks (skips media/archives automatically).
+  final bool autoCompress;
 
   Set<TransferMedium> get enabledMediums => {
     if (wifiEnabled) TransferMedium.wifi,
@@ -40,6 +47,8 @@ class TransferConfig {
     int? parallelStreamsPerLink,
     bool? hedgingEnabled,
     int? maxInFlightMb,
+    bool? turboWireSpeed,
+    bool? autoCompress,
   }) => TransferConfig(
     wifiEnabled: wifiEnabled ?? this.wifiEnabled,
     usbEnabled: usbEnabled ?? this.usbEnabled,
@@ -49,6 +58,8 @@ class TransferConfig {
         parallelStreamsPerLink ?? this.parallelStreamsPerLink,
     hedgingEnabled: hedgingEnabled ?? this.hedgingEnabled,
     maxInFlightMb: maxInFlightMb ?? this.maxInFlightMb,
+    turboWireSpeed: turboWireSpeed ?? this.turboWireSpeed,
+    autoCompress: autoCompress ?? this.autoCompress,
   );
 }
 

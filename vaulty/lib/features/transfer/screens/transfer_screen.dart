@@ -340,6 +340,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
         file: file,
         links: links,
         enableEncryption: true,
+        encryptChunks: !config.turboWireSpeed,
+        autoCompress: config.autoCompress,
         maxInFlightBytes: config.maxInFlightMb * 1024 * 1024,
         waitForApproval: true,
         senderName: _localDeviceName(),
@@ -979,6 +981,26 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                           .read(transferConfigProvider.notifier)
                           .state = config.copyWith(
                         usbEnabled: !config.usbEnabled,
+                      ),
+                    ),
+                    AppChip(
+                      label: config.turboWireSpeed
+                          ? 'Turbo (Wire Speed)'
+                          : 'Full E2EE (Slower)',
+                      selected: config.turboWireSpeed,
+                      onTap: () => ref
+                          .read(transferConfigProvider.notifier)
+                          .state = config.copyWith(
+                        turboWireSpeed: !config.turboWireSpeed,
+                      ),
+                    ),
+                    AppChip(
+                      label: 'Auto-compress',
+                      selected: config.autoCompress,
+                      onTap: () => ref
+                          .read(transferConfigProvider.notifier)
+                          .state = config.copyWith(
+                        autoCompress: !config.autoCompress,
                       ),
                     ),
                   ],

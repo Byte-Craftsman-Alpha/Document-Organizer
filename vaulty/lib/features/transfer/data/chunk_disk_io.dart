@@ -33,6 +33,34 @@ String _fastChunkHashSync(Uint8List bytes) {
 /// Zero-copy offset-based disk I/O with atomic checkpoint persistence.
 /// Never loads an entire file into RAM (safe for 2-3 GB RAM devices).
 class ChunkDiskIO {
+  static final _fastZlib = ZLibCodec(level: 1);
+  static const _preCompressedExts = <String>{
+    'jpg', 'jpeg', 'png', 'webp', 'heic', 'avif', 'gif',
+    'mp4', 'mkv', 'mov', 'webm', 'avi',
+    'mp3', 'aac', 'ogg', 'opus', 'flac', 'm4a',
+    'zip', 'gz', '7z', 'rar', 'xz', 'zst', 'apk', 'pdf',
+  };
+
+  /// Returns true when [fileName] is worth attempting fast level-1 zlib compression.
+  static bool isCompressible(String fileName) {
+    final dot = fileName.lastIndexOf('.');
+    if (dot < 0 || dot == fileName.length - 1) return true;
+    return !_preCompressedExts.contains(fileName.substring(dot + 1).toLowerCase());
+  }
+
+  /// Compresses [data] only if it achieves >= 10% size savings; otherwise returns raw bytes.
+  static (Uint8List bytes, bool compressed) maybeCompress(Uint8List data) {
+    if (data.length < 4096) return (data, false);
+    final out = Uint8List.fromList(_fastZlib.encode(data));
+    if (out.length < (data.length * 0.90).round()) {
+      return (out, true);
+    }
+    return (data, false);
+  }
+
+  static Uint8List decompress(Uint8List data) =>
+      Uint8List.fromList(_fastZlib.decode(data));
+
   static String sha256Hex(Uint8List bytes) => _sha256HexSync(bytes);
   static String fastChunkHash(Uint8List bytes) => _fastChunkHashSync(bytes);
 

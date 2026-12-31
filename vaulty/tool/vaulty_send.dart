@@ -11,10 +11,11 @@ Future<void> main(List<String> args) async {
     stderr.writeln('Usage: dart run tool/vaulty_send.dart <host> <file_path> [streams] [port]');
     exit(64);
   }
-  final host = args[0];
-  final file = File(args[1]);
-  final streams = args.length >= 3 ? int.parse(args[2]) : 4;
-  final port = args.length >= 4 ? int.parse(args[3]) : LanDiscovery.defaultTransferPort;
+  final positional = args.where((a) => !a.startsWith('--')).toList();
+  final host = positional[0];
+  final file = File(positional[1]);
+  final streams = positional.length >= 3 ? int.parse(positional[2]) : 4;
+  final port = positional.length >= 4 ? int.parse(positional[3]) : LanDiscovery.defaultTransferPort;
   if (!await file.exists()) {
     stderr.writeln('File not found: ${file.path}');
     exit(66);
@@ -45,14 +46,18 @@ Future<void> main(List<String> args) async {
       );
     },
   );
+  final turbo = args.contains('--turbo');
+  final compress = args.contains('--compress');
   final plain = args.contains('--plain');
   final result = await engine.sendFile(
     file: file,
     links: links,
     enableEncryption: !plain,
+    encryptChunks: !(plain || turbo),
+    autoCompress: compress,
     waitForApproval: true,
     senderName: '${Platform.localHostname} (Linux Desktop)',
-    estimatedMaxMbps: 5.0,
+    estimatedMaxMbps: turbo ? 30.0 : 5.0,
   );
   sw.stop();
   for (final l in links) {
