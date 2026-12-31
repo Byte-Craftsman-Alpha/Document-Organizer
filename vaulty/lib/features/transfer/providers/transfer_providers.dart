@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
+import '../data/capability_cache.dart';
 import '../data/lan_discovery.dart';
 import '../data/usb_transport.dart';
 import '../domain/capability_detector.dart';
@@ -69,7 +70,7 @@ final localAddressesProvider = FutureProvider<Map<String, List<String>>>(
 );
 
 final localCapabilitiesProvider = FutureProvider<DeviceCapabilities>(
-  (ref) => CapabilityDetector.detect(),
+  (ref) => CapabilityCache.loadOrDetect(),
 );
 
 final lanDiscoveryProvider = Provider<LanDiscovery>((ref) {
