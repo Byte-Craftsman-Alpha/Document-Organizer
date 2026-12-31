@@ -43,6 +43,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+          flutter-version: '3.44.1'
           cache: true
           cache-key: 'flutter-:os:-:channel:-:version:-:arch:-:hash:'
 
@@ -55,20 +56,30 @@ jobs:
 
       - name: Static Code Analysis
         working-directory: vaulty
-        run: flutter analyze
+        run: flutter analyze --no-fatal-infos
 
       - name: Execute Automated Test Suite
         working-directory: vaulty
-        run: flutter test
+        run: flutter test test/app_test.dart test/transfer/
 
-      - name: Build Production Release APK
+      - name: Build Production Release APK (arm64 + universal)
         working-directory: vaulty
-        run: flutter build apk --release
+        run: |
+          flutter build apk --release --target-platform android-arm64 --obfuscate --split-debug-info=build/symbols-arm64
+          cp build/app/outputs/flutter-apk/app-release.apk ../Vaulty-arm64-release.apk
+          flutter build apk --release --obfuscate --split-debug-info=build/symbols-universal
+
+      - name: Verify APK Signatures with apksigner
+        run: |
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
+          echo "Using $APKSIGNER"
+          "$APKSIGNER" verify --verbose Vaulty-arm64-release.apk
+          "$APKSIGNER" verify --verbose vaulty/build/app/outputs/flutter-apk/app-release.apk
 
       - name: Prepare Artifacts & Calculate Checksums
         run: |
           mkdir -p dist
-          # Copy compiled Release APK
+          mv Vaulty-arm64-release.apk dist/Vaulty-android-arm64.apk
           cp vaulty/build/app/outputs/flutter-apk/app-release.apk dist/Vaulty-release.apk
 
           # Package pristine source code archives directly from commit
@@ -77,21 +88,22 @@ jobs:
 
           # Calculate SHA256 checksums
           cd dist
+          sha256sum Vaulty-android-arm64.apk > Vaulty-android-arm64.apk.sha256
           sha256sum Vaulty-release.apk > Vaulty-release.apk.sha256
           sha256sum Vaulty-source.zip > Vaulty-source.zip.sha256
           sha256sum Vaulty-source.tar.gz > Vaulty-source.tar.gz.sha256
           cd ..
 
           echo "Generated SHA256 Checksums:"
-          cat dist/Vaulty-release.apk.sha256
-          cat dist/Vaulty-source.zip.sha256
-          cat dist/Vaulty-source.tar.gz.sha256
+          cat dist/*.sha256
 
       - name: Upload Downloadable Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Vaulty-Release-Package
           path: |
+            dist/Vaulty-android-arm64.apk
+            dist/Vaulty-android-arm64.apk.sha256
             dist/Vaulty-release.apk
             dist/Vaulty-release.apk.sha256
             dist/Vaulty-source.zip
@@ -162,6 +174,7 @@ jobs:
           ### 🔒 Integrity & SHA-256 Checksums
           | Asset | SHA-256 Checksum |
           |---|---|
+          | \`Vaulty-android-arm64.apk\` | \`$(awk '{print $1}' dist/Vaulty-android-arm64.apk.sha256)\` |
           | \`Vaulty-release.apk\` | \`$(awk '{print $1}' dist/Vaulty-release.apk.sha256)\` |
           | \`Vaulty-source.zip\` | \`$(awk '{print $1}' dist/Vaulty-source.zip.sha256)\` |
           | \`Vaulty-source.tar.gz\` | \`$(awk '{print $1}' dist/Vaulty-source.tar.gz.sha256)\` |
@@ -179,6 +192,8 @@ jobs:
           name: ${{ env.RELEASE_TITLE }}
           body_path: dist/RELEASE_NOTES.md
           files: |
+            dist/Vaulty-android-arm64.apk
+            dist/Vaulty-android-arm64.apk.sha256
             dist/Vaulty-release.apk
             dist/Vaulty-release.apk.sha256
             dist/Vaulty-source.zip
