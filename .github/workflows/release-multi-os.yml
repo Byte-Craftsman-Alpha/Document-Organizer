@@ -80,8 +80,7 @@ jobs:
       - name: Build Standalone Linux GUI App
         working-directory: vaulty
         run: |
-          sed -i 's/target_compile_options(\${TARGET} PRIVATE -Werror)/target_compile_options(${TARGET} PRIVATE -Werror -Wno-deprecated-literal-operator)/g' linux/CMakeLists.txt
-          echo 'add_compile_options(-Wno-deprecated-literal-operator)' >> linux/CMakeLists.txt
+          sed -i -E 's/operator ""[[:space:]]+(_json)/operator""\1/g' linux/flutter/ephemeral/.plugin_symlinks/flutter_secure_storage_linux/linux/include/json.hpp
           flutter build linux --release -t lib/main_desktop.dart
       - name: Package Single-File AppImage
         run: |
