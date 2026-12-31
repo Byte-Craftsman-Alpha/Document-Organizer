@@ -93,4 +93,14 @@ class LocalApBridge {
       await _ch.invokeMethod<void>('openSettings', {'kind': kind});
     } catch (_) {}
   }
+
+  /// Queries live Android Wi-Fi standard (4/5/6/7), band, link speed, and USB controller speed.
+  static Future<Map<String, dynamic>?> detectHardware() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      return await _ch.invokeMapMethod<String, dynamic>('detectHardware');
+    } catch (_) {
+      return null;
+    }
+  }
 }

@@ -3,6 +3,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import '../../../core/utils/format.dart';
 import '../../../core/widgets/app_widgets.dart';
@@ -31,9 +32,12 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
   final portCtrl = TextEditingController(
     text: '${LanDiscovery.defaultTransferPort}',
   );
-  final pairCtrl = TextEditingController();
 
   _ShareMode _mode = _ShareMode.landing;
+  int _pairTab = 0; // 0 = Scan QR, 1 = Manual connect
+  MobileScannerController? _scannerCtrl;
+  bool _qrHandling = false;
+
   MultiPathEngine? _activeSendEngine;
   MultiPathEngine? _activeReceiveEngine;
   ServerSocket? _receiverServer;
@@ -45,7 +49,6 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
   bool scanning = false;
   double peakSpeedBps = 0;
   String? _resolvedDeviceName;
-  Duration? _lastElapsed;
   (String host, int port)? _lastTarget;
   List<TransferHistoryEntry> _history = const [];
 
@@ -60,6 +63,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
 
   @override
   void dispose() {
+    _disposeScanner();
     _activeSendEngine?.cancel();
     _activeReceiveEngine?.cancel();
     _receiverServer?.close();
@@ -67,8 +71,20 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     LocalApBridge.stopTemporaryAp();
     hostCtrl.dispose();
     portCtrl.dispose();
-    pairCtrl.dispose();
     super.dispose();
+  }
+
+  void _ensureScanner() {
+    if (!(Platform.isAndroid || Platform.isIOS)) return;
+    _scannerCtrl ??= MobileScannerController(
+      detectionSpeed: DetectionSpeed.normal,
+      formats: const [BarcodeFormat.qrCode],
+    );
+  }
+
+  void _disposeScanner() {
+    _scannerCtrl?.dispose();
+    _scannerCtrl = null;
   }
 
   bool get _isTransferActive {
@@ -117,7 +133,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     final ok = await AppDialog.confirm(
       context,
       title: 'Delete transfer history?',
-      message: 'This removes your recent Direct Share records from this device.',
+      message:
+          'This removes your recent Direct Share records from this device.',
       confirmLabel: 'Delete',
       destructive: true,
     );
@@ -220,6 +237,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
   }
 
   Future<void> _enterReceiveMode() async {
+    _disposeScanner();
     setState(() {
       _mode = _ShareMode.receive;
       _stopAfterActiveTransfer = false;
@@ -230,7 +248,12 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
   }
 
   Future<void> _enterSendMode() async {
-    setState(() => _mode = _ShareMode.send);
+    final defaultTab = (Platform.isAndroid || Platform.isIOS) ? 0 : 1;
+    setState(() {
+      _mode = _ShareMode.send;
+      _pairTab = defaultTab;
+    });
+    if (defaultTab == 0) _ensureScanner();
     await _scanDevices();
   }
 
@@ -250,6 +273,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
       return;
     }
     if (_mode == _ShareMode.send) {
+      _disposeScanner();
       setState(() => _mode = _ShareMode.landing);
     }
   }
@@ -309,6 +333,93 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     if (mounted) {
       setState(() => scanning = false);
     }
+  }
+
+  Future<void> _openOptionsSheet() async {
+    final caps = ref.read(localCapabilitiesProvider).valueOrNull;
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => Consumer(
+        builder: (context, ref, _) {
+          final cfg = ref.watch(transferConfigProvider);
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(
+                Space.md,
+                0,
+                Space.md,
+                Space.md,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Transfer options',
+                    style: context.type.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  if (caps != null) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      'Best mode: ${caps.recommendedMethod}',
+                      style: context.mutedCaption,
+                    ),
+                  ],
+                  const SizedBox(height: Space.xs),
+                  CheckboxListTile(
+                    value: cfg.wifiEnabled,
+                    title: const Text('Wi-Fi LAN / Temp AP'),
+                    subtitle: Text(
+                      caps != null
+                          ? '${caps.wifiStandard}${caps.wifiFreqMhz >= 5000 ? ' · 5 GHz' : ''}'
+                          : 'Use local Wi-Fi links',
+                    ),
+                    onChanged: (v) =>
+                        ref.read(transferConfigProvider.notifier).state = cfg
+                            .copyWith(wifiEnabled: v ?? cfg.wifiEnabled),
+                  ),
+                  CheckboxListTile(
+                    value: cfg.usbEnabled,
+                    title: const Text('USB cable'),
+                    subtitle: Text(
+                      caps != null
+                          ? '${caps.usbVersion} detected'
+                          : 'Use direct USB tunnel when plugged in',
+                    ),
+                    onChanged: (v) =>
+                        ref.read(transferConfigProvider.notifier).state = cfg
+                            .copyWith(usbEnabled: v ?? cfg.usbEnabled),
+                  ),
+                  CheckboxListTile(
+                    value: cfg.turboWireSpeed,
+                    title: const Text('Turbo (wire speed)'),
+                    subtitle: const Text(
+                      'Encrypted handshake + checksummed raw chunks',
+                    ),
+                    onChanged: (v) =>
+                        ref.read(transferConfigProvider.notifier).state = cfg
+                            .copyWith(turboWireSpeed: v ?? cfg.turboWireSpeed),
+                  ),
+                  CheckboxListTile(
+                    value: cfg.autoCompress,
+                    title: const Text('Auto-compress'),
+                    subtitle: const Text(
+                      'Speeds up logs & documents; skips photos/video',
+                    ),
+                    onChanged: (v) =>
+                        ref.read(transferConfigProvider.notifier).state = cfg
+                            .copyWith(autoCompress: v ?? cfg.autoCompress),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
   }
 
   Future<bool> _confirmIncomingFile(TransferManifest manifest) async {
@@ -379,6 +490,22 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     return decision ?? false;
   }
 
+  Future<void> _onQrDetected(BarcodeCapture capture) async {
+    if (_qrHandling) return;
+    final raw = capture.barcodes.firstOrNull?.rawValue;
+    if (raw == null || raw.isEmpty) return;
+    final token = PairingToken.tryParse(raw);
+    if (token == null) return;
+    _qrHandling = true;
+    HapticFeedback.mediumImpact();
+    try {
+      await _sendWithPairingToken(token);
+    } finally {
+      await Future<void>.delayed(const Duration(seconds: 2));
+      _qrHandling = false;
+    }
+  }
+
   Future<void> _sendWithPairingToken(PairingToken token) async {
     if (token.isExpired) {
       notice(context, 'QR pairing data expired. Refresh QR on the receiver.');
@@ -419,7 +546,6 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
 
     _lastTarget = (host, port);
     peakSpeedBps = 0;
-    _lastElapsed = null;
     final sw = Stopwatch()..start();
     ref.read(transferSnapshotProvider.notifier).state = TransferSnapshot(
       state: TransferState.preparing,
@@ -523,7 +649,11 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
         peakBps: peakSpeedBps,
       );
       if (mounted) {
-        setState(() => _lastElapsed = sw.elapsed);
+        if (result.state == TransferState.completed) {
+          // Clear completed card immediately; record stays in Recent transfers.
+          ref.read(transferSnapshotProvider.notifier).state =
+              const TransferSnapshot();
+        }
         notice(
           context,
           switch (result.state) {
@@ -606,7 +736,6 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
           }
 
           peakSpeedBps = 0;
-          _lastElapsed = null;
           final recvSw = Stopwatch()..start();
           final engine = MultiPathEngine(
             onSnapshot: (snap) {
@@ -637,7 +766,11 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                   peakBps: peakSpeedBps,
                 );
                 if (mounted) {
-                  setState(() => _lastElapsed = recvSw.elapsed);
+                  if (result.state == TransferState.completed) {
+                    // Remove completed progress card immediately; keep in Recent transfers.
+                    ref.read(transferSnapshotProvider.notifier).state =
+                        const TransferSnapshot();
+                  }
                   notice(
                     context,
                     switch (result.state) {
@@ -697,8 +830,12 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     final subtitle = switch (_mode) {
       _ShareMode.landing => 'Fast local sharing over Wi-Fi & USB.',
       _ShareMode.receive => 'Scan QR or stay visible on local Wi-Fi.',
-      _ShareMode.send => 'Pick a nearby receiver or paste QR data.',
+      _ShareMode.send => 'Pick a nearby receiver or scan its QR.',
     };
+
+    final showProgress =
+        snap.state != TransferState.idle &&
+        snap.state != TransferState.completed;
 
     return PopScope(
       canPop: _mode == _ShareMode.landing,
@@ -735,7 +872,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
               icon: AppIcons.refresh,
               onPressed: () async {
                 await _refreshPairingToken();
-                if (Platform.isAndroid && (_apInfo == null || !_apInfo!.active)) {
+                if (Platform.isAndroid &&
+                    (_apInfo == null || !_apInfo!.active)) {
                   await _startTempAp();
                 }
               },
@@ -753,7 +891,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
         ],
         children: [
           if (_mode == _ShareMode.landing) ...[
-            _buildCompactStrip(context, caps, config),
+            _buildCompactBar(context, caps, config),
             AppCard(
               onTap: _enterReceiveMode,
               padding: const EdgeInsets.all(Space.lg),
@@ -828,7 +966,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          'Discover nearby receivers or pair by QR data',
+                          'Discover receivers, scan QR, or enter IP',
                           style: context.mutedCaption,
                         ),
                       ],
@@ -838,10 +976,10 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                 ],
               ),
             ),
-            if (snap.state != TransferState.idle) _buildProgressCard(context, snap),
+            if (showProgress) _buildProgressCard(context, snap),
             _buildHistorySection(context),
           ] else if (_mode == _ShareMode.receive) ...[
-            _buildCompactStrip(context, caps, config),
+            _buildCompactBar(context, caps, config),
             _buildApStatusBanner(context),
             if (_activePairingToken != null)
               AppCard(
@@ -935,26 +1073,37 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                   ],
                 ),
               ),
-            if (snap.state != TransferState.idle) _buildProgressCard(context, snap),
+            if (showProgress) _buildProgressCard(context, snap),
           ] else ...[
-            _buildCompactStrip(context, caps, config),
-            if (snap.state != TransferState.idle) _buildProgressCard(context, snap),
+            _buildCompactBar(context, caps, config),
+            if (showProgress) _buildProgressCard(context, snap),
 
-            // Nearby Devices (on-demand 4s scan)
+            // Nearby Devices (on-demand 4s scan) — vertically centered Refresh!
             AppCard(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
                       Expanded(
-                        child: SectionHeader(
-                          'Nearby receivers',
-                          subtitle: scanning
-                              ? 'Scanning for 4s…'
-                              : peers.isEmpty
-                              ? 'Tap Refresh to find devices'
-                              : '${peers.length} found',
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              'Nearby receivers',
+                              style: context.type.titleMedium,
+                            ),
+                            Text(
+                              scanning
+                                  ? 'Scanning for 4s…'
+                                  : peers.isEmpty
+                                  ? 'Tap Refresh to find devices'
+                                  : '${peers.length} found',
+                              style: context.mutedCaption,
+                            ),
+                          ],
                         ),
                       ),
                       TextButton.icon(
@@ -970,9 +1119,10 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                       ),
                     ],
                   ),
+                  const SizedBox(height: Space.sm),
                   if (scanning && peers.isEmpty)
                     Padding(
-                      padding: const EdgeInsets.symmetric(vertical: Space.sm),
+                      padding: const EdgeInsets.symmetric(vertical: Space.xs),
                       child: Row(
                         children: [
                           const SizedBox(
@@ -1068,77 +1218,199 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
               ),
             ),
 
-            // QR Pairing Data / Direct IP
-            AppCard(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const SectionHeader(
-                    'Pair by QR data or IP',
-                    subtitle: 'Auto-joins temporary AP when supported',
-                  ),
-                  AppTextField(
-                    label: 'QR pairing data',
-                    hint: 'vaulty://ds1?...',
-                    controller: pairCtrl,
-                  ),
-                  const SizedBox(height: Space.sm),
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      Expanded(
-                        flex: 2,
-                        child: AppTextField(
-                          label: 'Host IP',
-                          hint: '192.168.x.x or 127.0.0.1',
-                          controller: hostCtrl,
+            // Single 2-tab Connect box: Scan QR | Manual connect (Host IP + Port only)
+            _buildPairOrManualCard(context),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// Single-line minimalistic speed/hardware badge + checkbox options menu icon.
+  Widget _buildCompactBar(
+    BuildContext context,
+    DeviceCapabilities? caps,
+    TransferConfig config,
+  ) {
+    final enabledCount = [
+      config.wifiEnabled,
+      config.usbEnabled,
+      config.turboWireSpeed,
+      config.autoCompress,
+    ].where((e) => e).length;
+    final hwLabel = caps != null
+        ? '~${caps.estimatedMaxMbps.round()} MB/s · ${caps.usbVersion} · ${caps.wifiStandard}'
+        : 'Detecting hardware…';
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        Expanded(
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: StatusPill(
+              hwLabel,
+              tone: caps != null && (caps.hasUsb3 || caps.hasWifi6OrEthernet)
+                  ? StatusTone.healthy
+                  : StatusTone.neutral,
+            ),
+          ),
+        ),
+        const SizedBox(width: Space.xs),
+        Badge(
+          label: Text('$enabledCount'),
+          isLabelVisible: enabledCount > 0,
+          child: AppIconButton(
+            label: 'Transfer options',
+            icon: AppIcons.settings,
+            onPressed: _openOptionsSheet,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPairOrManualCard(BuildContext context) {
+    final isMobile = Platform.isAndroid || Platform.isIOS;
+    return AppCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SegmentedButton<int>(
+            segments: const [
+              ButtonSegment<int>(
+                value: 0,
+                icon: Icon(AppIcons.scanner, size: 18),
+                label: Text('Scan QR'),
+              ),
+              ButtonSegment<int>(
+                value: 1,
+                icon: Icon(AppIcons.edit, size: 18),
+                label: Text('Manual connect'),
+              ),
+            ],
+            selected: {_pairTab},
+            onSelectionChanged: (sel) {
+              final next = sel.first;
+              setState(() => _pairTab = next);
+              if (next == 0) {
+                _ensureScanner();
+              } else {
+                _disposeScanner();
+              }
+            },
+          ),
+          const SizedBox(height: Space.md),
+          if (_pairTab == 0) ...[
+            if (isMobile) ...[
+              Builder(
+                builder: (_) {
+                  _ensureScanner();
+                  return ClipRRect(
+                    borderRadius: Corners.card,
+                    child: SizedBox(
+                      height: 240,
+                      width: double.infinity,
+                      child: MobileScanner(
+                        controller: _scannerCtrl,
+                        onDetect: _onQrDetected,
+                        errorBuilder: (ctx, err) => Container(
+                          color: ctx.colors.surfaceContainer,
+                          padding: const EdgeInsets.all(Space.md),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(
+                                AppIcons.camera,
+                                size: 32,
+                                color: ctx.colors.onSurfaceVariant,
+                              ),
+                              const SizedBox(height: Space.xs),
+                              Text(
+                                'Camera permission is needed to scan QR codes.',
+                                style: ctx.mutedCaption,
+                                textAlign: TextAlign.center,
+                              ),
+                              const SizedBox(height: Space.xs),
+                              TextButton(
+                                onPressed: () =>
+                                    LocalApBridge.openSettings('permissions'),
+                                child: const Text('Open settings'),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
-                      const SizedBox(width: Space.sm),
-                      SizedBox(
-                        width: 108,
-                        child: AppTextField(
-                          label: 'Port',
-                          hint: '45789',
-                          controller: portCtrl,
-                          keyboardType: TextInputType.number,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: Space.md),
-                  SizedBox(
-                    height: Metrics.touch,
-                    child: AppButton(
-                      label: 'Select file & send',
-                      icon: AppIcons.share,
-                      onPressed: () {
-                        final rawPair = pairCtrl.text.trim();
-                        if (rawPair.isNotEmpty) {
-                          final token = PairingToken.tryParse(rawPair);
-                          if (token == null) {
-                            notice(context, 'Invalid QR pairing data.');
-                            return;
-                          }
-                          _sendWithPairingToken(token);
-                          return;
-                        }
-                        final host = hostCtrl.text.trim();
-                        final port =
-                            int.tryParse(portCtrl.text.trim()) ??
-                            LanDiscovery.defaultTransferPort;
-                        if (host.isEmpty) {
-                          notice(
-                            context,
-                            'Enter a host IP or paste QR pairing data.',
-                          );
-                          return;
-                        }
-                        _sendFileTo(host, port);
-                      },
                     ),
+                  );
+                },
+              ),
+              const SizedBox(height: Space.xs),
+              Text(
+                'Point the camera at the receiver’s QR code to auto-connect.',
+                style: context.mutedCaption,
+                textAlign: TextAlign.center,
+              ),
+            ] else
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: Space.md),
+                child: Column(
+                  children: [
+                    Icon(
+                      AppIcons.scanner,
+                      size: 36,
+                      color: context.colors.onSurfaceVariant,
+                    ),
+                    const SizedBox(height: Space.xs),
+                    Text(
+                      'Camera QR scanning is available on mobile.\nUse Nearby receivers or Manual connect on Desktop.',
+                      style: context.mutedCaption,
+                      textAlign: TextAlign.center,
+                    ),
+                  ],
+                ),
+              ),
+          ] else ...[
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Expanded(
+                  flex: 2,
+                  child: AppTextField(
+                    label: 'Host IP',
+                    hint: '192.168.x.x',
+                    controller: hostCtrl,
                   ),
-                ],
+                ),
+                const SizedBox(width: Space.sm),
+                SizedBox(
+                  width: 108,
+                  child: AppTextField(
+                    label: 'Port',
+                    hint: '${LanDiscovery.defaultTransferPort}',
+                    controller: portCtrl,
+                    keyboardType: TextInputType.number,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: Space.md),
+            SizedBox(
+              height: Metrics.touch,
+              child: AppButton(
+                label: 'Select file & send',
+                icon: AppIcons.share,
+                onPressed: () {
+                  final host = hostCtrl.text.trim();
+                  final port =
+                      int.tryParse(portCtrl.text.trim()) ??
+                      LanDiscovery.defaultTransferPort;
+                  if (host.isEmpty) {
+                    notice(context, 'Enter the receiver’s IP address.');
+                    return;
+                  }
+                  _sendFileTo(host, port);
+                },
               ),
             ),
           ],
@@ -1146,48 +1418,6 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
       ),
     );
   }
-
-  /// Minimalistic single inline strip replacing separate speed & medium cards.
-  Widget _buildCompactStrip(
-    BuildContext context,
-    DeviceCapabilities? caps,
-    TransferConfig config,
-  ) => Wrap(
-    spacing: Space.xs,
-    runSpacing: Space.xxs,
-    crossAxisAlignment: WrapCrossAlignment.center,
-    children: [
-      if (caps != null)
-        StatusPill(
-          '~${caps.estimatedMaxMbps.round()} MB/s · ${caps.hasUsb3 ? 'USB 3' : 'USB 2'}',
-          tone: caps.hasUsb3 ? StatusTone.healthy : StatusTone.neutral,
-        ),
-      AppChip(
-        label: 'Wi-Fi',
-        selected: config.wifiEnabled,
-        onTap: () => ref.read(transferConfigProvider.notifier).state = config
-            .copyWith(wifiEnabled: !config.wifiEnabled),
-      ),
-      AppChip(
-        label: 'USB',
-        selected: config.usbEnabled,
-        onTap: () => ref.read(transferConfigProvider.notifier).state = config
-            .copyWith(usbEnabled: !config.usbEnabled),
-      ),
-      AppChip(
-        label: 'Turbo',
-        selected: config.turboWireSpeed,
-        onTap: () => ref.read(transferConfigProvider.notifier).state = config
-            .copyWith(turboWireSpeed: !config.turboWireSpeed),
-      ),
-      AppChip(
-        label: 'Compress',
-        selected: config.autoCompress,
-        onTap: () => ref.read(transferConfigProvider.notifier).state = config
-            .copyWith(autoCompress: !config.autoCompress),
-      ),
-    ],
-  );
 
   Widget _buildApStatusBanner(BuildContext context) {
     if (_apStarting) {
@@ -1282,6 +1512,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Expanded(
                 child: Text(
@@ -1418,23 +1649,6 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                     style: context.mutedCaption,
                   ),
                 ],
-              ),
-            ],
-            if (snap.state == TransferState.completed && _lastElapsed != null) ...[
-              const SizedBox(height: Space.xs),
-              Text(
-                'Total time: ${(_lastElapsed!.inMilliseconds / 1000).toStringAsFixed(2)}s',
-                style: context.type.labelLarge?.copyWith(
-                  color: context.colors.primary,
-                ),
-              ),
-            ],
-            if (snap.outputPath != null &&
-                snap.state == TransferState.completed) ...[
-              const SizedBox(height: Space.xs),
-              Text(
-                'Saved: ${snap.outputPath}',
-                style: context.mutedCaption,
               ),
             ],
             if (snap.pairingPin != null) ...[

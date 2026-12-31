@@ -47,6 +47,7 @@ class UsbTransportHelper {
             !name.contains('ccmni') &&
             !name.contains('p2p') &&
             !name.contains('tun') &&
+            !name.contains('ipsec') &&
             !name.contains('docker') &&
             !name.contains('tailscale')) {
           for (final addr in iface.addresses) {
@@ -74,6 +75,7 @@ class UsbTransportHelper {
         if (name.contains('rmnet') ||
             name.contains('ccmni') ||
             name.contains('tun') ||
+            name.contains('ipsec') ||
             name.contains('docker') ||
             name.contains('tailscale') ||
             name.contains('usb') ||

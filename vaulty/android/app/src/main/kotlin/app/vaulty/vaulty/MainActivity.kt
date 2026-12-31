@@ -102,6 +102,7 @@ class MainActivity : FlutterFragmentActivity() {
             bridge.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "startAp" -> startLocalHotspot(result)
+                    "detectHardware" -> result.success(detectHardwareCaps())
                     "stopAp" -> {
                         stopLocalHotspot()
                         result.success(null)
@@ -481,6 +482,72 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onDestroy() {
         stopLocalHotspot()
         super.onDestroy()
+    }
+
+    private fun detectHardwareCaps(): Map<String, Any?> {
+        var wifiStandard = "Wi-Fi"
+        var wifiFreqMhz = 0
+        var wifiLinkMbps = 0
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            val info = wm.connectionInfo
+            if (info != null) {
+                wifiFreqMhz = info.frequency
+                wifiLinkMbps = info.linkSpeed
+                wifiStandard = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    when (info.wifiStandard) {
+                        7 -> "Wi-Fi 7"
+                        6 -> "Wi-Fi 6"
+                        5 -> "Wi-Fi 5"
+                        4 -> "Wi-Fi 4"
+                        else -> if (wifiFreqMhz >= 5000) "Wi-Fi 5" else "Wi-Fi 4"
+                    }
+                } else {
+                    if (wifiFreqMhz >= 5000) "Wi-Fi 5" else "Wi-Fi 4"
+                }
+            }
+        } catch (_: Exception) {}
+
+        var usbVersion = "USB 2.0"
+        var usbSpeedMbps = 480
+        try {
+            val udcDir = File("/sys/class/udc")
+            if (udcDir.exists() && udcDir.isDirectory) {
+                udcDir.listFiles()?.forEach { node ->
+                    val speedFile = File(node, "current_speed")
+                    if (speedFile.exists() && speedFile.canRead()) {
+                        val raw = speedFile.readText().trim().lowercase()
+                        when {
+                            raw.contains("super-speed-plus") -> {
+                                usbVersion = "USB 3.2"
+                                usbSpeedMbps = 10000
+                            }
+                            raw.contains("super-speed") -> {
+                                usbVersion = "USB 3.0"
+                                usbSpeedMbps = 5000
+                            }
+                            raw.contains("high-speed") -> {
+                                usbVersion = "USB 2.0"
+                                usbSpeedMbps = 480
+                            }
+                            raw.contains("full-speed") -> {
+                                usbVersion = "USB 1.1"
+                                usbSpeedMbps = 12
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        return mapOf(
+            "wifiStandard" to wifiStandard,
+            "wifiFreqMhz" to wifiFreqMhz,
+            "wifiLinkMbps" to wifiLinkMbps,
+            "usbVersion" to usbVersion,
+            "usbSpeedMbps" to usbSpeedMbps,
+        )
     }
 
     private fun stopLocalHotspot() {

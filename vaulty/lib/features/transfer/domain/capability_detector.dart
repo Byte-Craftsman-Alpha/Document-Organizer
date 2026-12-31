@@ -1,4 +1,5 @@
 import 'dart:io';
+import '../data/local_ap_bridge.dart';
 import 'transfer_models.dart';
 
 /// Detected hardware & transport capabilities used to auto-tune transfer speed.
@@ -15,6 +16,10 @@ class DeviceCapabilities {
     required this.recommendedChunkBytes,
     required this.estimatedMaxMbps,
     required this.summary,
+    this.usbVersion = 'USB 2.0',
+    this.wifiStandard = 'Wi-Fi',
+    this.wifiLinkMbps = 0,
+    this.wifiFreqMhz = 0,
   });
 
   final String osName;
@@ -28,11 +33,19 @@ class DeviceCapabilities {
   final int recommendedChunkBytes;
   final double estimatedMaxMbps;
   final String summary;
+  final String usbVersion;
+  final String wifiStandard;
+  final int wifiLinkMbps;
+  final int wifiFreqMhz;
 
   Map<String, dynamic> toJson() => {
     'os': osName,
     'cores': cpuCores,
     'usb3': hasUsb3,
+    'usbVersion': usbVersion,
+    'wifiStandard': wifiStandard,
+    'wifiLinkMbps': wifiLinkMbps,
+    'wifiFreqMhz': wifiFreqMhz,
     'wifi6OrEth': hasWifi6OrEthernet,
     'method': recommendedMethod,
     'streams': recommendedStreams,
@@ -69,7 +82,10 @@ class CapabilityDetector {
           hasEthernet = true;
           lan.addAll(iface.addresses.map((a) => a.address));
         } else if (!name.contains('rmnet') &&
+            !name.contains('ccmni') &&
+            !name.contains('p2p') &&
             !name.contains('tun') &&
+            !name.contains('ipsec') &&
             !name.contains('docker') &&
             !name.contains('tailscale')) {
           lan.addAll(iface.addresses.map((a) => a.address));
@@ -77,50 +93,91 @@ class CapabilityDetector {
       }
     } catch (_) {}
 
-    // Best-effort USB 3.0 detection on Linux via sysfs USB speed (5000 / 10000 / 20000 Mbps).
+    // Live USB generation & Wi-Fi standard detection across Android & Linux.
     var hasUsb3 = false;
-    if (Platform.isLinux) {
+    var usbVersion = 'USB 2.0';
+    var wifiStandard = hasEthernet ? 'Ethernet' : 'Wi-Fi';
+    var wifiLinkMbps = 0;
+    var wifiFreqMhz = 0;
+
+    if (Platform.isAndroid) {
+      final hw = await LocalApBridge.detectHardware();
+      if (hw != null) {
+        usbVersion = (hw['usbVersion'] as String?) ?? usbVersion;
+        final usbSpeed = (hw['usbSpeedMbps'] as int?) ?? 480;
+        hasUsb3 = usbSpeed >= 5000;
+        wifiStandard = (hw['wifiStandard'] as String?) ?? wifiStandard;
+        wifiLinkMbps = (hw['wifiLinkMbps'] as int?) ?? 0;
+        wifiFreqMhz = (hw['wifiFreqMhz'] as int?) ?? 0;
+      }
+    } else if (Platform.isLinux) {
       try {
         final usbDir = Directory('/sys/bus/usb/devices');
         if (await usbDir.exists()) {
+          double bestSpeed = 0;
           await for (final entry in usbDir.list()) {
             final speedFile = File('${entry.path}/speed');
             if (await speedFile.exists()) {
               final raw = (await speedFile.readAsString()).trim();
               final speed = double.tryParse(raw) ?? 0;
-              if (speed >= 5000) {
-                hasUsb3 = true;
-                break;
+              if (speed > bestSpeed) {
+                bestSpeed = speed;
               }
             }
+          }
+          if (bestSpeed >= 20000) {
+            hasUsb3 = true;
+            usbVersion = 'USB 3.2 Gen 2x2';
+          } else if (bestSpeed >= 10000) {
+            hasUsb3 = true;
+            usbVersion = 'USB 3.2 Gen 2';
+          } else if (bestSpeed >= 5000) {
+            hasUsb3 = true;
+            usbVersion = 'USB 3.0';
+          } else if (bestSpeed > 0) {
+            usbVersion = 'USB 2.0';
           }
         }
       } catch (_) {}
     }
 
-    final hasFastLan = hasEthernet || lan.isNotEmpty;
-    final double estMbps = (hasUsb3 ? 280.0 : (hasUsbLink ? 30.0 : 0.0)) +
-        (hasEthernet ? 110.0 : (hasFastLan ? (Platform.isAndroid ? 5.0 : 25.0) : 0.0));
-    final finalEst = estMbps > 0 ? estMbps : 5.0;
+    final isWifi6 =
+        wifiStandard.contains('Wi-Fi 6') || wifiStandard.contains('Wi-Fi 7');
+    final isWifi5 = wifiStandard.contains('Wi-Fi 5') || wifiFreqMhz >= 5000;
+    final double wifiRealMbps = hasEthernet
+        ? 110.0
+        : (wifiLinkMbps > 0
+              ? (wifiLinkMbps * 0.55 / 8.0).clamp(3.0, 180.0)
+              : (isWifi6
+                    ? 120.0
+                    : isWifi5
+                    ? 38.0
+                    : (lan.isNotEmpty ? (Platform.isAndroid ? 5.0 : 25.0) : 0.0)));
+    final double usbRealMbps = hasUsb3
+        ? (usbVersion.contains('3.2') ? 380.0 : 240.0)
+        : (hasUsbLink ? 35.0 : 0.0);
+    final double finalEst = (usbRealMbps + wifiRealMbps) > 0
+        ? (usbRealMbps + wifiRealMbps)
+        : 5.0;
 
-    final int streams = hasUsb3 || hasEthernet
+    final int streams = hasUsb3 || hasEthernet || isWifi6
         ? (cores >= 4 ? 6 : 4)
         : (cores >= 4 ? 4 : 2);
-    final int chunkBytes = hasUsb3
+    final int chunkBytes = hasUsb3 || isWifi6
         ? 8 * 1024 * 1024
-        : (hasEthernet ? 4 * 1024 * 1024 : 2 * 1024 * 1024);
+        : (hasEthernet || isWifi5 ? 4 * 1024 * 1024 : 2 * 1024 * 1024);
 
-    final method = hasUsb3 && hasFastLan
-        ? 'USB 3.0 + Wi-Fi/LAN bonded'
+    final method = hasUsb3 && lan.isNotEmpty
+        ? '$usbVersion + $wifiStandard bonded'
         : hasUsb3
-        ? 'USB 3.0 SuperSpeed'
-        : hasUsbLink && hasFastLan
-        ? 'USB 2.0 + Wi-Fi LAN bonded'
+        ? '$usbVersion SuperSpeed'
+        : hasUsbLink && lan.isNotEmpty
+        ? '$usbVersion + $wifiStandard bonded'
         : hasEthernet
         ? 'Gigabit Ethernet LAN'
-        : hasFastLan
-        ? 'Wi-Fi LAN (multi-stream)'
-        : 'USB tunnel / Hotspot fallback';
+        : lan.isNotEmpty
+        ? '$wifiStandard (${wifiFreqMhz >= 5000 ? '5 GHz' : 'LAN'})'
+        : 'USB tunnel / Temp AP';
 
     final summary =
         '$method · ~$streams streams · ${chunkBytes ~/ (1024 * 1024)} MB chunks · est. ${finalEst.round()} MB/s';
@@ -129,7 +186,7 @@ class CapabilityDetector {
       osName: Platform.operatingSystem,
       cpuCores: cores,
       hasUsb3: hasUsb3,
-      hasWifi6OrEthernet: hasEthernet,
+      hasWifi6OrEthernet: hasEthernet || isWifi6,
       lanAddresses: lan,
       usbAddresses: usb,
       recommendedMethod: method,
@@ -137,6 +194,10 @@ class CapabilityDetector {
       recommendedChunkBytes: chunkBytes,
       estimatedMaxMbps: finalEst,
       summary: summary,
+      usbVersion: usbVersion,
+      wifiStandard: wifiStandard,
+      wifiLinkMbps: wifiLinkMbps,
+      wifiFreqMhz: wifiFreqMhz,
     );
   }
 
