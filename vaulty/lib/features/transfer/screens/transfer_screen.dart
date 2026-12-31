@@ -34,9 +34,10 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
   );
 
   _ShareMode _mode = _ShareMode.landing;
-  int _pairTab = 0; // 0 = Scan QR, 1 = Manual connect
+  int _sendTab = 0; // 0 = Nearby, 1 = Scan QR (lazy camera), 2 = Manual
   MobileScannerController? _scannerCtrl;
   bool _qrHandling = false;
+  Duration? _lastElapsed;
 
   MultiPathEngine? _activeSendEngine;
   MultiPathEngine? _activeReceiveEngine;
@@ -236,8 +237,25 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     return fallback;
   }
 
+  void _clearStickyResultIfIdle() {
+    if (!_isTransferActive &&
+        _activeSendEngine == null &&
+        _activeReceiveEngine == null) {
+      final s = ref.read(transferSnapshotProvider).state;
+      if (s == TransferState.completed ||
+          s == TransferState.cancelled ||
+          s == TransferState.failed ||
+          s == TransferState.declined) {
+        ref.read(transferSnapshotProvider.notifier).state =
+            const TransferSnapshot();
+        _lastElapsed = null;
+      }
+    }
+  }
+
   Future<void> _enterReceiveMode() async {
     _disposeScanner();
+    _clearStickyResultIfIdle();
     setState(() {
       _mode = _ShareMode.receive;
       _stopAfterActiveTransfer = false;
@@ -248,16 +266,17 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
   }
 
   Future<void> _enterSendMode() async {
-    final defaultTab = (Platform.isAndroid || Platform.isIOS) ? 0 : 1;
+    _disposeScanner(); // Never start camera until user taps Scan QR tab.
+    _clearStickyResultIfIdle();
     setState(() {
       _mode = _ShareMode.send;
-      _pairTab = defaultTab;
+      _sendTab = 0;
     });
-    if (defaultTab == 0) _ensureScanner();
     await _scanDevices();
   }
 
   Future<void> _handleBack() async {
+    _clearStickyResultIfIdle();
     if (_mode == _ShareMode.receive) {
       if (_isTransferActive || _activeReceiveEngine != null) {
         _stopAfterActiveTransfer = true;
@@ -491,13 +510,16 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
   }
 
   Future<void> _onQrDetected(BarcodeCapture capture) async {
-    if (_qrHandling) return;
+    if (_qrHandling || _sendTab != 1) return;
     final raw = capture.barcodes.firstOrNull?.rawValue;
     if (raw == null || raw.isEmpty) return;
     final token = PairingToken.tryParse(raw);
     if (token == null) return;
     _qrHandling = true;
     HapticFeedback.mediumImpact();
+    // Release camera immediately while pairing / picking file.
+    _disposeScanner();
+    setState(() => _sendTab = 0);
     try {
       await _sendWithPairingToken(token);
     } finally {
@@ -546,6 +568,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
 
     _lastTarget = (host, port);
     peakSpeedBps = 0;
+    _lastElapsed = null;
     final sw = Stopwatch()..start();
     ref.read(transferSnapshotProvider.notifier).state = TransferSnapshot(
       state: TransferState.preparing,
@@ -649,11 +672,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
         peakBps: peakSpeedBps,
       );
       if (mounted) {
-        if (result.state == TransferState.completed) {
-          // Clear completed card immediately; record stays in Recent transfers.
-          ref.read(transferSnapshotProvider.notifier).state =
-              const TransferSnapshot();
-        }
+        setState(() => _lastElapsed = sw.elapsed);
+        // Keep the result card visible until the user navigates away or taps Dismiss.
         notice(
           context,
           switch (result.state) {
@@ -736,6 +756,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
           }
 
           peakSpeedBps = 0;
+          _lastElapsed = null;
           final recvSw = Stopwatch()..start();
           final engine = MultiPathEngine(
             onSnapshot: (snap) {
@@ -766,11 +787,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                   peakBps: peakSpeedBps,
                 );
                 if (mounted) {
-                  if (result.state == TransferState.completed) {
-                    // Remove completed progress card immediately; keep in Recent transfers.
-                    ref.read(transferSnapshotProvider.notifier).state =
-                        const TransferSnapshot();
-                  }
+                  setState(() => _lastElapsed = recvSw.elapsed);
+                  // Keep result card visible until the user leaves this page or taps Dismiss.
                   notice(
                     context,
                     switch (result.state) {
@@ -833,9 +851,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
       _ShareMode.send => 'Pick a nearby receiver or scan its QR.',
     };
 
-    final showProgress =
-        snap.state != TransferState.idle &&
-        snap.state != TransferState.completed;
+    final showProgress = snap.state != TransferState.idle;
 
     return PopScope(
       canPop: _mode == _ShareMode.landing,
@@ -1078,148 +1094,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
             _buildCompactBar(context, caps, config),
             if (showProgress) _buildProgressCard(context, snap),
 
-            // Nearby Devices (on-demand 4s scan) — vertically centered Refresh!
-            AppCard(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              'Nearby receivers',
-                              style: context.type.titleMedium,
-                            ),
-                            Text(
-                              scanning
-                                  ? 'Scanning for 4s…'
-                                  : peers.isEmpty
-                                  ? 'Tap Refresh to find devices'
-                                  : '${peers.length} found',
-                              style: context.mutedCaption,
-                            ),
-                          ],
-                        ),
-                      ),
-                      TextButton.icon(
-                        onPressed: scanning ? null : _scanDevices,
-                        icon: scanning
-                            ? const SizedBox(
-                                width: 14,
-                                height: 14,
-                                child: CircularProgressIndicator(strokeWidth: 2),
-                              )
-                            : const Icon(AppIcons.refresh, size: 18),
-                        label: Text(scanning ? 'Scanning' : 'Refresh'),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: Space.sm),
-                  if (scanning && peers.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: Space.xs),
-                      child: Row(
-                        children: [
-                          const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          ),
-                          const SizedBox(width: Space.sm),
-                          Expanded(
-                            child: Text(
-                              'Looking for devices in Receive mode…',
-                              style: context.mutedCaption,
-                            ),
-                          ),
-                        ],
-                      ),
-                    )
-                  else if (peers.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: Space.xs),
-                      child: Text(
-                        'Open Direct Share → Receive on the other device, then tap Refresh.',
-                        style: context.mutedCaption,
-                      ),
-                    )
-                  else
-                    for (final p in peers) ...[
-                      Material(
-                        color: p.isReceiving
-                            ? context.tokens.mint.withValues(alpha: 0.12)
-                            : context.colors.surfaceContainer,
-                        borderRadius: Corners.card,
-                        clipBehavior: Clip.antiAlias,
-                        child: InkWell(
-                          onTap: () => _sendFileTo(p.host, p.port),
-                          child: Padding(
-                            padding: const EdgeInsets.all(Space.sm + 2),
-                            child: Row(
-                              children: [
-                                Container(
-                                  width: 40,
-                                  height: 40,
-                                  decoration: BoxDecoration(
-                                    color: p.isReceiving
-                                        ? context.tokens.mint
-                                              .withValues(alpha: 0.25)
-                                        : context.colors.surface,
-                                    borderRadius: Corners.thumb,
-                                  ),
-                                  child: Icon(
-                                    p.isReceiving
-                                        ? AppIcons.download
-                                        : AppIcons.share,
-                                    size: 20,
-                                    color: context.colors.onSurface,
-                                  ),
-                                ),
-                                const SizedBox(width: Space.sm),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        p.name,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: context.type.bodyLarge?.copyWith(
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                      Text(
-                                        '${p.isReceiving ? 'Ready · ' : ''}${p.host}'
-                                        '${p.maxEstimatedMbps != null ? ' · ~${(caps != null ? (p.maxEstimatedMbps! < caps.estimatedMaxMbps ? p.maxEstimatedMbps! : caps.estimatedMaxMbps) : p.maxEstimatedMbps!).round()} MB/s' : ''}',
-                                        style: context.mutedCaption,
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                const SizedBox(width: Space.xs),
-                                FilledButton(
-                                  onPressed: () => _sendFileTo(p.host, p.port),
-                                  child: const Text('Send'),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: Space.xs),
-                    ],
-                ],
-              ),
-            ),
-
-            // Single 2-tab Connect box: Scan QR | Manual connect (Host IP + Port only)
-            _buildPairOrManualCard(context),
+            // Single 3-tab card: Nearby | Scan QR (lazy camera) | Manual
+            _buildSendConnectCard(context, peers, caps),
           ],
         ],
       ),
@@ -1270,30 +1146,40 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     );
   }
 
-  Widget _buildPairOrManualCard(BuildContext context) {
+  Widget _buildSendConnectCard(
+    BuildContext context,
+    List<TransferPeer> peers,
+    DeviceCapabilities? caps,
+  ) {
     final isMobile = Platform.isAndroid || Platform.isIOS;
     return AppCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           SegmentedButton<int>(
+            showSelectedIcon: false,
             segments: const [
               ButtonSegment<int>(
                 value: 0,
-                icon: Icon(AppIcons.scanner, size: 18),
-                label: Text('Scan QR'),
+                icon: Icon(AppIcons.share, size: 17),
+                label: Text('Nearby'),
               ),
               ButtonSegment<int>(
                 value: 1,
-                icon: Icon(AppIcons.edit, size: 18),
-                label: Text('Manual connect'),
+                icon: Icon(AppIcons.scanner, size: 17),
+                label: Text('Scan QR'),
+              ),
+              ButtonSegment<int>(
+                value: 2,
+                icon: Icon(AppIcons.edit, size: 17),
+                label: Text('Manual'),
               ),
             ],
-            selected: {_pairTab},
+            selected: {_sendTab},
             onSelectionChanged: (sel) {
               final next = sel.first;
-              setState(() => _pairTab = next);
-              if (next == 0) {
+              setState(() => _sendTab = next);
+              if (next == 1) {
                 _ensureScanner();
               } else {
                 _disposeScanner();
@@ -1301,7 +1187,137 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
             },
           ),
           const SizedBox(height: Space.md),
-          if (_pairTab == 0) ...[
+          if (_sendTab == 0) ...[
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        'Nearby receivers',
+                        style: context.type.titleMedium,
+                      ),
+                      Text(
+                        scanning
+                            ? 'Scanning for 4s…'
+                            : peers.isEmpty
+                            ? 'Tap Refresh to find devices'
+                            : '${peers.length} found',
+                        style: context.mutedCaption,
+                      ),
+                    ],
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: scanning ? null : _scanDevices,
+                  icon: scanning
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(AppIcons.refresh, size: 18),
+                  label: Text(scanning ? 'Scanning' : 'Refresh'),
+                ),
+              ],
+            ),
+            const SizedBox(height: Space.sm),
+            if (scanning && peers.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: Space.sm),
+                child: Row(
+                  children: [
+                    const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                    const SizedBox(width: Space.sm),
+                    Expanded(
+                      child: Text(
+                        'Looking for devices in Receive mode…',
+                        style: context.mutedCaption,
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            else if (peers.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: Space.xs),
+                child: Text(
+                  'Open Direct Share → Receive on the other device, then tap Refresh.',
+                  style: context.mutedCaption,
+                ),
+              )
+            else
+              for (final p in peers) ...[
+                Material(
+                  color: p.isReceiving
+                      ? context.tokens.mint.withValues(alpha: 0.12)
+                      : context.colors.surfaceContainer,
+                  borderRadius: Corners.card,
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: () => _sendFileTo(p.host, p.port),
+                    child: Padding(
+                      padding: const EdgeInsets.all(Space.sm + 2),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 40,
+                            height: 40,
+                            decoration: BoxDecoration(
+                              color: p.isReceiving
+                                  ? context.tokens.mint.withValues(alpha: 0.25)
+                                  : context.colors.surface,
+                              borderRadius: Corners.thumb,
+                            ),
+                            child: Icon(
+                              p.isReceiving
+                                  ? AppIcons.download
+                                  : AppIcons.share,
+                              size: 20,
+                              color: context.colors.onSurface,
+                            ),
+                          ),
+                          const SizedBox(width: Space.sm),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  p.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: context.type.bodyLarge?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                Text(
+                                  '${p.isReceiving ? 'Ready · ' : ''}${p.host}'
+                                  '${p.maxEstimatedMbps != null ? ' · ~${(caps != null ? (p.maxEstimatedMbps! < caps.estimatedMaxMbps ? p.maxEstimatedMbps! : caps.estimatedMaxMbps) : p.maxEstimatedMbps!).round()} MB/s' : ''}',
+                                  style: context.mutedCaption,
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: Space.xs),
+                          FilledButton(
+                            onPressed: () => _sendFileTo(p.host, p.port),
+                            child: const Text('Send'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: Space.xs),
+              ],
+          ] else if (_sendTab == 1) ...[
             if (isMobile) ...[
               Builder(
                 builder: (_) {
@@ -1363,7 +1379,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                     ),
                     const SizedBox(height: Space.xs),
                     Text(
-                      'Camera QR scanning is available on mobile.\nUse Nearby receivers or Manual connect on Desktop.',
+                      'Camera QR scanning is available on mobile.\nUse Nearby or Manual on Desktop.',
                       style: context.mutedCaption,
                       textAlign: TextAlign.center,
                     ),
@@ -1651,6 +1667,23 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                 ],
               ),
             ],
+            if (snap.state == TransferState.completed && _lastElapsed != null) ...[
+              const SizedBox(height: Space.xs),
+              Text(
+                'Total time: ${(_lastElapsed!.inMilliseconds / 1000).toStringAsFixed(2)}s',
+                style: context.type.labelLarge?.copyWith(
+                  color: context.colors.primary,
+                ),
+              ),
+            ],
+            if (snap.outputPath != null &&
+                snap.state == TransferState.completed) ...[
+              const SizedBox(height: Space.xs),
+              Text(
+                'Saved: ${snap.outputPath}',
+                style: context.mutedCaption,
+              ),
+            ],
             if (snap.pairingPin != null) ...[
               const SizedBox(height: Space.xs),
               Text(
@@ -1709,17 +1742,40 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                   ),
                 ],
               ),
-            ] else if ((snap.state == TransferState.failed ||
-                    snap.state == TransferState.cancelled ||
-                    snap.state == TransferState.declined) &&
-                _lastTarget != null &&
-                _mode == _ShareMode.send) ...[
+            ] else if (snap.state == TransferState.completed ||
+                snap.state == TransferState.failed ||
+                snap.state == TransferState.cancelled ||
+                snap.state == TransferState.declined) ...[
               const SizedBox(height: Space.sm),
-              AppButton(
-                label: 'Retry transfer',
-                icon: AppIcons.refresh,
-                secondary: true,
-                onPressed: () => _sendFileTo(_lastTarget!.$1, _lastTarget!.$2),
+              Row(
+                children: [
+                  if (snap.state != TransferState.completed &&
+                      _lastTarget != null &&
+                      _mode == _ShareMode.send) ...[
+                    Expanded(
+                      child: AppButton(
+                        label: 'Retry',
+                        icon: AppIcons.refresh,
+                        secondary: true,
+                        onPressed: () =>
+                            _sendFileTo(_lastTarget!.$1, _lastTarget!.$2),
+                      ),
+                    ),
+                    const SizedBox(width: Space.xs),
+                  ],
+                  Expanded(
+                    child: AppButton(
+                      label: 'Dismiss',
+                      icon: AppIcons.close,
+                      secondary: true,
+                      onPressed: () {
+                        ref.read(transferSnapshotProvider.notifier).state =
+                            const TransferSnapshot();
+                        setState(() => _lastElapsed = null);
+                      },
+                    ),
+                  ),
+                ],
               ),
             ],
           ],

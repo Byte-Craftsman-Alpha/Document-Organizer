@@ -34,6 +34,7 @@ class MultiPathEngine {
   String? _activePin;
   void Function(TransferLink link)? _receiverAttacher;
   Future<void> Function(FrameType type)? _controlSender;
+  void Function()? _forceCancel;
   void Function()? _onPausedChanged;
 
   String? get pairingPin => _activePin;
@@ -71,14 +72,25 @@ class MultiPathEngine {
     } catch (_) {}
   }
 
-  /// Cancels active transfer and notifies the remote peer over the wire immediately.
+  /// Cancels active transfer immediately and notifies the remote peer over the wire.
   void cancel() {
+    if (_cancelled) {
+      _forceCancel?.call();
+      return;
+    }
     _cancelled = true;
     _paused = false;
-    try {
-      _controlSender?.call(FrameType.cancel);
-    } catch (_) {}
     _cleanupTimers();
+    final send = _controlSender;
+    if (send != null) {
+      unawaited(
+        send(FrameType.cancel)
+            .timeout(const Duration(milliseconds: 300))
+            .catchError((Object _) {}),
+      );
+    }
+    // Unblock all pending completers synchronously so cancel can never hang.
+    _forceCancel?.call();
   }
 
   void _cleanupTimers() {
@@ -246,9 +258,13 @@ class MultiPathEngine {
           } catch (_) {}
         }
       }
-      if (type == FrameType.cancel && !completer.isCompleted) {
-        completer.complete();
-      }
+    };
+    _forceCancel = () {
+      if (!handshakeDone.isCompleted) handshakeDone.complete();
+      if (!approvalCompleter.isCompleted) approvalCompleter.complete(false);
+      if (!completeAckCompleter.isCompleted) completeAckCompleter.complete(false);
+      if (!completer.isCompleted) completer.complete();
+      emit(TransferState.cancelled, error: 'Transfer cancelled.');
     };
     _onPausedChanged = () {
       lastProgressMs = DateTime.now().millisecondsSinceEpoch;
@@ -474,11 +490,17 @@ class MultiPathEngine {
         );
         if (!ok) {
           final snap = TransferSnapshot(
-            state: declined ? TransferState.declined : TransferState.failed,
+            state: (_cancelled || peerCancelled)
+                ? TransferState.cancelled
+                : declined
+                ? TransferState.declined
+                : TransferState.failed,
             fileName: manifest.fileName,
             totalBytes: manifest.sizeBytes,
             totalChunks: manifest.totalChunks,
-            error: declined
+            error: (_cancelled || peerCancelled)
+                ? 'Transfer cancelled.'
+                : declined
                 ? 'Receiver declined the file transfer.'
                 : 'Receiver did not respond in time.',
           );
@@ -559,6 +581,7 @@ class MultiPathEngine {
       return finalSnap;
     } finally {
       _controlSender = null;
+      _forceCancel = null;
       _onPausedChanged = null;
       _cleanupTimers();
       for (final sub in _subs.values) {
@@ -686,9 +709,11 @@ class MultiPathEngine {
           } catch (_) {}
         }
       }
-      if (type == FrameType.cancel && !doneCompleter.isCompleted) {
-        doneCompleter.complete();
-      }
+    };
+    _forceCancel = () {
+      if (!manifestReady.isCompleted) manifestReady.complete();
+      if (!doneCompleter.isCompleted) doneCompleter.complete();
+      emit(TransferState.cancelled, error: 'Transfer cancelled.');
     };
     _onPausedChanged = () {
       lastRecvMs = DateTime.now().millisecondsSinceEpoch;
@@ -767,6 +792,11 @@ class MultiPathEngine {
               if (onApprovalRequest != null) {
                 emit(TransferState.waitingApproval);
                 final accepted = await onApprovalRequest(incoming);
+                if (_cancelled || peerCancelled) {
+                  if (!manifestReady.isCompleted) manifestReady.complete();
+                  if (!doneCompleter.isCompleted) doneCompleter.complete();
+                  return;
+                }
                 if (!accepted) {
                   declined = true;
                   await sendEncrypted(link, FrameType.decline, Uint8List(0));
@@ -908,6 +938,22 @@ class MultiPathEngine {
         } catch (_) {
           // Keep link listening unless all links close.
         }
+      }, onDone: () {
+        if (!_links.values.any((l) => l.isConnected) &&
+            !doneCompleter.isCompleted &&
+            (bitmask == null || !bitmask!.isComplete)) {
+          recvError = 'Sender disconnected.';
+          if (!manifestReady.isCompleted) manifestReady.complete();
+          doneCompleter.complete();
+        }
+      }, onError: (_) {
+        if (!_links.values.any((l) => l.isConnected) &&
+            !doneCompleter.isCompleted &&
+            (bitmask == null || !bitmask!.isComplete)) {
+          recvError = 'Connection lost.';
+          if (!manifestReady.isCompleted) manifestReady.complete();
+          doneCompleter.complete();
+        }
       });
     }
 
@@ -1041,6 +1087,7 @@ class MultiPathEngine {
       return result;
     } finally {
       _controlSender = null;
+      _forceCancel = null;
       _onPausedChanged = null;
       _receiverAttacher = null;
       _cleanupTimers();

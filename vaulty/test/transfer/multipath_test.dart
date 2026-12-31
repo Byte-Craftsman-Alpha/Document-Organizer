@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -605,5 +606,71 @@ void main() {
     expect(whenStalled.length, 1);
     expect(whenStalled.first.chunkIndex, 1);
     expect(whenStalled.first.isHedge, isTrue);
+  });
+
+  test('Cancelling during waitingApproval resolves immediately on both peers', () async {
+    final dir = await Directory.systemTemp.createTemp('vaulty-cancel-');
+    try {
+      final srcFile = File('${dir.path}/cancel_me.bin');
+      await srcFile.writeAsBytes(Uint8List(512 * 1024));
+      final outDir = Directory('${dir.path}/out');
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      Future<TransferSnapshot>? recvFuture;
+      final approvalSeen = Completer<void>();
+      final serverLinks = <TransferLink>[];
+
+      final acceptSub = server.listen((sock) {
+        final link = TcpTransferLink(
+          id: 1,
+          medium: TransferMedium.wifi,
+          socket: sock,
+        );
+        serverLinks.add(link);
+        recvFuture = MultiPathEngine().receiveFile(
+          outputDir: outDir,
+          links: [link],
+          onApprovalRequest: (_) async {
+            if (!approvalSeen.isCompleted) approvalSeen.complete();
+            // Simulate user sitting on the approval dialog indefinitely.
+            await Future<void>.delayed(const Duration(seconds: 30));
+            return true;
+          },
+        );
+      });
+
+      final clientLink = await TcpTransferLink.connect(
+        id: 1,
+        medium: TransferMedium.wifi,
+        host: '127.0.0.1',
+        port: server.port,
+      );
+      final sendEngine = MultiPathEngine();
+      final sw = Stopwatch()..start();
+      final sendFuture = sendEngine.sendFile(
+        file: srcFile,
+        links: [clientLink],
+        waitForApproval: true,
+        senderName: 'Cancel-Test',
+      );
+      await approvalSeen.future.timeout(const Duration(seconds: 5));
+      sendEngine.cancel();
+
+      final sendSnap = await sendFuture.timeout(const Duration(seconds: 3));
+      final recvSnap = await recvFuture!.timeout(const Duration(seconds: 3));
+      sw.stop();
+
+      expect(sendSnap.state, TransferState.cancelled);
+      expect(recvSnap.state, TransferState.cancelled);
+      expect(sw.elapsed.inSeconds, lessThan(5));
+
+      await clientLink.close();
+      for (final l in serverLinks) {
+        await l.close();
+      }
+      await acceptSub.cancel();
+      await server.close();
+    } finally {
+      await dir.delete(recursive: true);
+    }
   });
 }
