@@ -45,10 +45,11 @@ Future<void> main(List<String> args) async {
       );
     },
   );
+  final plain = args.contains('--plain');
   final result = await engine.sendFile(
     file: file,
     links: links,
-    enableEncryption: true,
+    enableEncryption: !plain,
     waitForApproval: true,
     senderName: '${Platform.localHostname} (Linux Desktop)',
     estimatedMaxMbps: 5.0,
