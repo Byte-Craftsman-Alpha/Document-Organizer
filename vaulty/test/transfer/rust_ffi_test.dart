@@ -305,7 +305,7 @@ void main() {
                 links: [link],
                 enableEncryption: true,
               )
-              .then(recvDone.complete);
+              .then(recvDone.complete, onError: recvDone.completeError);
         } else {
           recvEngine.attachReceiverLink(link);
         }
@@ -494,7 +494,7 @@ void main() {
                   links: [link],
                   enableEncryption: true,
                 )
-                .then(recvDone.complete);
+                .then(recvDone.complete, onError: recvDone.completeError);
           } else {
             // Fires immediately while receiveFile may still be creating outputDir!
             recvEngine.attachReceiverLink(link);

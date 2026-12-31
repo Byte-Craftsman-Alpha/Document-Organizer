@@ -1036,10 +1036,23 @@ class MultiPathEngine {
               );
               return;
             }
-            await serialIo(() => ChunkDiskIO.writeChunk(raf!, offset, data));
-            bitmask!.set(index);
-            receivedBytes += data.length;
-            lastRecvMs = DateTime.now().millisecondsSinceEpoch;
+            var wroteNow = false;
+            await serialIo(() async {
+              if (raf == null || _cancelled || peerCancelled || recvError != null) {
+                return;
+              }
+              if (bitmask!.get(index)) return;
+              await ChunkDiskIO.writeChunk(raf!, offset, data);
+              bitmask!.set(index);
+              receivedBytes += data.length;
+              wroteNow = true;
+            });
+            if (_cancelled || peerCancelled || recvError != null || raf == null) {
+              return;
+            }
+            if (wroteNow) {
+              lastRecvMs = DateTime.now().millisecondsSinceEpoch;
+            }
             // Send ACK immediately after validated write — persist checkpoint off the ACK critical path!
             await sendEncrypted(
               link,
@@ -1128,10 +1141,29 @@ class MultiPathEngine {
 
       await doneCompleter.future;
       stallTimer.cancel();
-      if (_cancelled || peerCancelled) {
-        await raf?.flush();
-        await raf?.close();
+
+      Future<void> closeRafSafely({required bool flush}) async {
+        for (final sub in _subs.values) {
+          await sub.cancel();
+        }
+        _subs.clear();
+        await ioTail;
+        final h = raf;
         raf = null;
+        if (h != null) {
+          if (flush) {
+            try {
+              await h.flush();
+            } catch (_) {}
+          }
+          try {
+            await h.close();
+          } catch (_) {}
+        }
+      }
+
+      if (_cancelled || peerCancelled) {
+        await closeRafSafely(flush: true);
         final snap = TransferSnapshot(
           state: TransferState.cancelled,
           fileName: manifest?.fileName,
@@ -1162,9 +1194,7 @@ class MultiPathEngine {
         return snap;
       }
       if (recvError != null) {
-        await raf?.flush();
-        await raf?.close();
-        raf = null;
+        await closeRafSafely(flush: true);
         final snap = TransferSnapshot(
           state: TransferState.failed,
           fileName: manifest?.fileName,
@@ -1186,9 +1216,7 @@ class MultiPathEngine {
 
       emit(TransferState.reconstructing, force: true);
       await checkpointTail;
-      await raf?.flush();
-      await raf?.close();
-      raf = null;
+      await closeRafSafely(flush: true);
 
       emit(TransferState.verifying, force: true);
       final useFullSha =
@@ -1246,7 +1274,14 @@ class MultiPathEngine {
       }
       _subs.clear();
       _links.clear();
-      await raf?.close();
+      await ioTail;
+      final leftover = raf;
+      raf = null;
+      if (leftover != null) {
+        try {
+          await leftover.close();
+        } catch (_) {}
+      }
     }
   }
 }
