@@ -263,17 +263,19 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
       _apInfo = info;
       _apStarting = false;
     });
-    // Regenerate QR token with AP credentials when temporary AP comes online.
+    // Regenerate QR token with AP credentials & live AP interface IP.
     if (receiving) {
-      await _refreshPairingToken();
+      await Future<void>.delayed(const Duration(milliseconds: 450));
+      if (mounted && receiving) {
+        await _refreshPairingToken();
+      }
     }
   }
 
   Future<void> _refreshPairingToken() async {
-    final caps = await ref.read(localCapabilitiesProvider.future);
-    final primaryHost = caps.lanAddresses.isNotEmpty
-        ? caps.lanAddresses.first
-        : (_apInfo?.active == true ? '192.168.43.1' : '127.0.0.1');
+    final primaryHost = await UsbTransportHelper.detectPreferredHost(
+      preferAp: _apInfo?.active == true,
+    );
     final token = PairingToken.create(
       host: primaryHost,
       port: LanDiscovery.defaultTransferPort,

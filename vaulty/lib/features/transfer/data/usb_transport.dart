@@ -29,7 +29,7 @@ class UsbTransportHelper {
     return result;
   }
 
-  /// Returns IPv4 addresses belonging to Wi-Fi / Ethernet LAN interfaces.
+  /// Returns IPv4 addresses belonging to Wi-Fi / Ethernet LAN / hotspot AP interfaces.
   static Future<List<String>> detectLanAddresses() async {
     final result = <String>[];
     try {
@@ -44,7 +44,11 @@ class UsbTransportHelper {
             !name.contains('ncm') &&
             !name.contains('ecm') &&
             !name.contains('rmnet') &&
-            !name.contains('tun')) {
+            !name.contains('ccmni') &&
+            !name.contains('p2p') &&
+            !name.contains('tun') &&
+            !name.contains('docker') &&
+            !name.contains('tailscale')) {
           for (final addr in iface.addresses) {
             result.add(addr.address);
           }
@@ -52,5 +56,54 @@ class UsbTransportHelper {
       }
     } catch (_) {}
     return result;
+  }
+
+  /// Picks the live host IPv4 address for QR pairing, never relying on stale
+  /// cache or cellular `rmnet` interfaces. When a temporary AP is active,
+  /// prefers the AP interface (`wlan1` / `ap0` / `swlan0` / `softap`).
+  static Future<String> detectPreferredHost({bool preferAp = false}) async {
+    try {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+        includeLoopback: false,
+      );
+      String? apIp;
+      String? lanIp;
+      for (final iface in interfaces) {
+        final name = iface.name.toLowerCase();
+        if (name.contains('rmnet') ||
+            name.contains('ccmni') ||
+            name.contains('tun') ||
+            name.contains('docker') ||
+            name.contains('tailscale') ||
+            name.contains('usb') ||
+            name.contains('rndis') ||
+            name.contains('ncm') ||
+            name.contains('ecm')) {
+          continue;
+        }
+        if (iface.addresses.isEmpty) continue;
+        final ip = iface.addresses.first.address;
+        final isAp =
+            name == 'wlan1' ||
+            name.startsWith('ap') ||
+            name.startsWith('swlan') ||
+            name.contains('softap');
+        if (isAp) {
+          apIp ??= ip;
+        } else if (name.startsWith('wlan') ||
+            name.startsWith('wl') ||
+            name.startsWith('eth') ||
+            name.startsWith('en')) {
+          lanIp ??= ip;
+        } else {
+          lanIp ??= ip;
+        }
+      }
+      if (preferAp && apIp != null) return apIp;
+      if (lanIp != null) return lanIp;
+      if (apIp != null) return apIp;
+    } catch (_) {}
+    return preferAp ? '192.168.43.1' : '127.0.0.1';
   }
 }
