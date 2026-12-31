@@ -3,10 +3,13 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:qr_flutter/qr_flutter.dart';
 import '../../../core/utils/format.dart';
 import '../../../core/widgets/app_widgets.dart';
 import '../data/capability_cache.dart';
 import '../data/lan_discovery.dart';
+import '../data/local_ap_bridge.dart';
+import '../data/transfer_history.dart';
 import '../data/usb_transport.dart';
 import '../domain/capability_detector.dart';
 import '../domain/pairing_token.dart';
@@ -35,17 +38,24 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
   MultiPathEngine? _activeReceiveEngine;
   ServerSocket? _receiverServer;
   PairingToken? _activePairingToken;
+  LocalApInfo? _apInfo;
+  bool _apStarting = false;
+  bool _stopAfterActiveTransfer = false;
   bool receiving = false;
   bool scanning = false;
   double peakSpeedBps = 0;
   String? _resolvedDeviceName;
   Duration? _lastElapsed;
   (String host, int port)? _lastTarget;
+  List<TransferHistoryEntry> _history = const [];
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _loadDeviceName());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _loadDeviceName();
+      _loadHistory();
+    });
   }
 
   @override
@@ -54,10 +64,69 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     _activeReceiveEngine?.cancel();
     _receiverServer?.close();
     ref.read(lanDiscoveryProvider).stop();
+    LocalApBridge.stopTemporaryAp();
     hostCtrl.dispose();
     portCtrl.dispose();
     pairCtrl.dispose();
     super.dispose();
+  }
+
+  bool get _isTransferActive {
+    final s = ref.read(transferSnapshotProvider).state;
+    return s == TransferState.preparing ||
+        s == TransferState.waitingApproval ||
+        s == TransferState.transferring ||
+        s == TransferState.reconstructing ||
+        s == TransferState.verifying;
+  }
+
+  Future<void> _loadHistory() async {
+    final items = await TransferHistory.load();
+    if (mounted) setState(() => _history = items);
+  }
+
+  Future<void> _recordHistory({
+    required String fileName,
+    required int sizeBytes,
+    required String direction,
+    required TransferState state,
+    required int durationMs,
+    required double peakBps,
+  }) async {
+    final status = switch (state) {
+      TransferState.completed => 'completed',
+      TransferState.declined => 'declined',
+      TransferState.cancelled => 'cancelled',
+      _ => 'failed',
+    };
+    final updated = await TransferHistory.add(
+      TransferHistoryEntry(
+        fileName: fileName,
+        sizeBytes: sizeBytes,
+        direction: direction,
+        status: status,
+        durationMs: durationMs,
+        peakBps: peakBps,
+        timestampMs: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+    if (mounted) setState(() => _history = updated);
+  }
+
+  Future<void> _clearHistory() async {
+    final ok = await AppDialog.confirm(
+      context,
+      title: 'Delete transfer history?',
+      message: 'This removes your recent Direct Share records from this device.',
+      confirmLabel: 'Delete',
+      destructive: true,
+    );
+    if (!ok) return;
+    await TransferHistory.clear();
+    if (mounted) {
+      setState(() => _history = const []);
+      notice(context, 'Transfer history deleted');
+    }
   }
 
   Future<void> _loadDeviceName() async {
@@ -101,13 +170,13 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     TransferState.idle => 'Idle',
     TransferState.scanning => 'Scanning…',
     TransferState.preparing => 'Preparing & chunking…',
-    TransferState.waitingApproval => 'Waiting for receiver approval…',
-    TransferState.transferring => 'Transferring chunks…',
+    TransferState.waitingApproval => 'Waiting for approval…',
+    TransferState.transferring => 'Transferring…',
     TransferState.reconstructing => 'Combining chunks…',
-    TransferState.verifying => 'Verifying integrity…',
+    TransferState.verifying => 'Verifying SHA-256…',
     TransferState.paused => 'Paused',
     TransferState.completed => 'Completed',
-    TransferState.declined => 'Rejected by receiver',
+    TransferState.declined => 'Rejected',
     TransferState.failed => 'Failed',
     TransferState.cancelled => 'Cancelled',
   };
@@ -151,9 +220,12 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
   }
 
   Future<void> _enterReceiveMode() async {
-    setState(() => _mode = _ShareMode.receive);
+    setState(() {
+      _mode = _ShareMode.receive;
+      _stopAfterActiveTransfer = false;
+    });
     if (!receiving) {
-      await _toggleReceive();
+      await _startReceiving();
     }
   }
 
@@ -162,8 +234,56 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     await _scanDevices();
   }
 
-  void _backToLanding() {
-    setState(() => _mode = _ShareMode.landing);
+  Future<void> _handleBack() async {
+    if (_mode == _ShareMode.receive) {
+      if (_isTransferActive || _activeReceiveEngine != null) {
+        _stopAfterActiveTransfer = true;
+        setState(() => _mode = _ShareMode.landing);
+        notice(
+          context,
+          'Transfer active — receiving will stop once finished',
+        );
+      } else {
+        await _stopReceiving();
+        if (mounted) setState(() => _mode = _ShareMode.landing);
+      }
+      return;
+    }
+    if (_mode == _ShareMode.send) {
+      setState(() => _mode = _ShareMode.landing);
+    }
+  }
+
+  Future<void> _startTempAp() async {
+    if (_apStarting) return;
+    setState(() => _apStarting = true);
+    final info = await LocalApBridge.startTemporaryAp();
+    if (!mounted) return;
+    setState(() {
+      _apInfo = info;
+      _apStarting = false;
+    });
+    // Regenerate QR token with AP credentials when temporary AP comes online.
+    if (receiving) {
+      await _refreshPairingToken();
+    }
+  }
+
+  Future<void> _refreshPairingToken() async {
+    final caps = await ref.read(localCapabilitiesProvider.future);
+    final primaryHost = caps.lanAddresses.isNotEmpty
+        ? caps.lanAddresses.first
+        : (_apInfo?.active == true ? '192.168.43.1' : '127.0.0.1');
+    final token = PairingToken.create(
+      host: primaryHost,
+      port: LanDiscovery.defaultTransferPort,
+      deviceName: _localDeviceName(),
+      apSsid: _apInfo?.active == true ? _apInfo?.ssid : null,
+      apPassword: _apInfo?.active == true ? _apInfo?.password : null,
+    );
+    if (mounted) {
+      setState(() => _activePairingToken = token);
+    }
   }
 
   /// On-demand 4-second LAN scan. Never polls continuously in background.
@@ -194,12 +314,9 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     final caps = ref.read(localCapabilitiesProvider).valueOrNull;
     final senderMbps = manifest.estimatedMaxMbps;
     final localMbps = caps?.estimatedMaxMbps;
-    double? effectiveMbps;
-    if (senderMbps != null && localMbps != null) {
-      effectiveMbps = senderMbps < localMbps ? senderMbps : localMbps;
-    } else {
-      effectiveMbps = senderMbps ?? localMbps;
-    }
+    final effectiveMbps = (senderMbps != null && localMbps != null)
+        ? (senderMbps < localMbps ? senderMbps : localMbps)
+        : (senderMbps ?? localMbps);
     final etaText = effectiveMbps != null && effectiveMbps > 0
         ? _formatEta(
             manifest.sizeBytes.toDouble(),
@@ -240,10 +357,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
             _InfoRow(label: 'Est. time', value: etaText),
             if (pin != null) ...[
               const SizedBox(height: Space.xs),
-              _InfoRow(
-                label: 'Security',
-                value: 'AES-256-GCM · PIN $pin',
-              ),
+              _InfoRow(label: 'Security', value: 'PIN $pin'),
             ],
           ],
         ),
@@ -263,10 +377,41 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     return decision ?? false;
   }
 
+  Future<void> _sendWithPairingToken(PairingToken token) async {
+    if (token.isExpired) {
+      notice(context, 'QR pairing data expired. Refresh QR on the receiver.');
+      return;
+    }
+    if (token.apSsid != null && token.apSsid!.isNotEmpty) {
+      if (Platform.isAndroid) {
+        notice(context, 'Connecting to receiver AP (${token.apSsid})…');
+        final joined = await LocalApBridge.connectToAp(
+          ssid: token.apSsid!,
+          password: token.apPassword ?? '',
+        );
+        if (!mounted) return;
+        if (!joined) {
+          notice(
+            context,
+            'Could not auto-join ${token.apSsid}. Trying current LAN / USB…',
+          );
+        }
+      } else {
+        notice(
+          context,
+          'Join Wi-Fi "${token.apSsid}" if on a separate network, then retry.',
+        );
+      }
+    }
+    await _sendFileTo(token.host, token.port);
+  }
+
   Future<void> _sendFileTo(String host, int port) async {
     final picked = await FilePicker.platform.pickFiles();
     if (picked == null || picked.files.single.path == null) return;
     final file = File(picked.files.single.path!);
+    final fileName = picked.files.single.name;
+    final fileSize = await file.length();
     final config = ref.read(transferConfigProvider);
     final caps = ref.read(localCapabilitiesProvider).valueOrNull;
 
@@ -276,13 +421,12 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     final sw = Stopwatch()..start();
     ref.read(transferSnapshotProvider.notifier).state = TransferSnapshot(
       state: TransferState.preparing,
-      fileName: picked.files.single.name,
+      fileName: fileName,
     );
 
     final links = <TransferLink>[];
     var nextId = 1;
     try {
-      // Connect Wi-Fi streams and USB tunnel concurrently (4x faster setup than sequential).
       final connectJobs = <Future<TransferLink?>>[];
       if (config.wifiEnabled) {
         final count = config.parallelStreamsPerLink.clamp(1, 8);
@@ -320,20 +464,23 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
             const TransferSnapshot(
               state: TransferState.failed,
               error:
-                  'Could not connect over Wi-Fi or USB. Make sure the receiver is waiting.',
+                  'Could not connect over Wi-Fi or USB. Make sure the receiver is open.',
             );
+        await _recordHistory(
+          fileName: fileName,
+          sizeBytes: fileSize,
+          direction: 'sent',
+          state: TransferState.failed,
+          durationMs: sw.elapsedMilliseconds,
+          peakBps: 0,
+        );
         if (mounted) {
-          notice(
-            context,
-            'Could not connect over Wi-Fi or USB. Make sure the receiver is waiting.',
-          );
+          notice(context, 'Could not connect. Ensure receiver is open.');
         }
         return;
       }
 
       final wifiOnly = links.every((l) => l.medium == TransferMedium.wifi);
-      // Anti-bufferbloat Wi-Fi tuning: keep 2.4 GHz / congested APs responsive while
-      // letting USB/Ethernet & fast multi-path use the full 16 MB window.
       final effectiveInFlightBytes = wifiOnly
           ? (Platform.isAndroid ? 4 * 1024 * 1024 : 8 * 1024 * 1024)
           : config.maxInFlightMb * 1024 * 1024;
@@ -365,6 +512,14 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
         estimatedMaxMbps: caps?.estimatedMaxMbps,
       );
       sw.stop();
+      await _recordHistory(
+        fileName: result.fileName ?? fileName,
+        sizeBytes: result.totalBytes > 0 ? result.totalBytes : fileSize,
+        direction: 'sent',
+        state: result.state,
+        durationMs: sw.elapsedMilliseconds,
+        peakBps: peakSpeedBps,
+      );
       if (mounted) {
         setState(() => _lastElapsed = sw.elapsed);
         notice(
@@ -374,10 +529,26 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
               'Sent ${result.fileName} in ${(sw.elapsedMilliseconds / 1000).toStringAsFixed(1)}s',
             TransferState.declined => 'Receiver rejected the file',
             TransferState.cancelled => 'Transfer cancelled',
-            _ => result.error ?? 'Transfer ended',
+            _ => result.error ?? 'Connection lost — transfer ended',
           },
         );
       }
+    } catch (e) {
+      sw.stop();
+      ref.read(transferSnapshotProvider.notifier).state = TransferSnapshot(
+        state: TransferState.failed,
+        fileName: fileName,
+        error: 'Connection dropped: $e',
+      );
+      await _recordHistory(
+        fileName: fileName,
+        sizeBytes: fileSize,
+        direction: 'sent',
+        state: TransferState.failed,
+        durationMs: sw.elapsedMilliseconds,
+        peakBps: peakSpeedBps,
+      );
+      if (mounted) notice(context, 'Connection dropped');
     } finally {
       _activeSendEngine = null;
       for (final l in links) {
@@ -386,18 +557,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     }
   }
 
-  Future<void> _toggleReceive() async {
-    final discovery = ref.read(lanDiscoveryProvider);
-    if (receiving) {
-      _activeReceiveEngine?.cancel();
-      _activeReceiveEngine = null;
-      _activePairingToken = null;
-      await _receiverServer?.close();
-      _receiverServer = null;
-      discovery.stopReceivingBeacon();
-      setState(() => receiving = false);
-      return;
-    }
+  Future<void> _startReceiving() async {
+    if (receiving) return;
     try {
       final server = await ServerSocket.bind(
         InternetAddress.anyIPv4,
@@ -406,16 +567,9 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
       );
       final config = ref.read(transferConfigProvider);
       final caps = await ref.read(localCapabilitiesProvider.future);
-      final primaryHost = caps.lanAddresses.isNotEmpty
-          ? caps.lanAddresses.first
-          : '127.0.0.1';
-      _activePairingToken = PairingToken.create(
-        host: primaryHost,
-        port: LanDiscovery.defaultTransferPort,
-        deviceName: _localDeviceName(),
-      );
       _receiverServer = server;
-      await discovery.startReceivingBeacon(
+      await _refreshPairingToken();
+      await ref.read(lanDiscoveryProvider).startReceivingBeacon(
         localId: ref.read(transferDeviceIdProvider),
         localName: _localDeviceName(),
         transferPort: LanDiscovery.defaultTransferPort,
@@ -424,71 +578,88 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
         hasUsb3: caps.hasUsb3,
         cpuCores: caps.cpuCores,
       );
-      setState(() => receiving = true);
       if (mounted) {
-        notice(context, 'Ready to receive — visible on LAN & pairing link');
+        setState(() => receiving = true);
       }
+
+      // Kick off temporary Wi-Fi AP creation in parallel (conflict-safe).
+      _startTempAp();
 
       final outDir = await _resolveOutputDir();
       var linkId = 1;
-      server.listen((socket) {
-        final medium = socket.address.address == '127.0.0.1'
-            ? TransferMedium.usb
-            : TransferMedium.wifi;
-        final link = TcpTransferLink(
-          id: linkId++,
-          medium: medium,
-          socket: socket,
-        );
+      server.listen(
+        (socket) {
+          final medium = socket.address.address == '127.0.0.1'
+              ? TransferMedium.usb
+              : TransferMedium.wifi;
+          final link = TcpTransferLink(
+            id: linkId++,
+            medium: medium,
+            socket: socket,
+          );
 
-        if (_activeReceiveEngine != null) {
-          _activeReceiveEngine!.attachReceiverLink(link);
-          return;
-        }
+          if (_activeReceiveEngine != null) {
+            _activeReceiveEngine!.attachReceiverLink(link);
+            return;
+          }
 
-        peakSpeedBps = 0;
-        _lastElapsed = null;
-        final recvSw = Stopwatch()..start();
-        final engine = MultiPathEngine(
-          onSnapshot: (snap) {
-            if (mounted) {
-              if (snap.aggregateSpeedBps > peakSpeedBps) {
-                peakSpeedBps = snap.aggregateSpeedBps;
-              }
-              ref.read(transferSnapshotProvider.notifier).state = snap;
-            }
-          },
-        );
-        _activeReceiveEngine = engine;
-        engine
-            .receiveFile(
-              outputDir: outDir,
-              links: [link],
-              enableEncryption: true,
-              onApprovalRequest: _confirmIncomingFile,
-            )
-            .then((result) {
-              recvSw.stop();
+          peakSpeedBps = 0;
+          _lastElapsed = null;
+          final recvSw = Stopwatch()..start();
+          final engine = MultiPathEngine(
+            onSnapshot: (snap) {
               if (mounted) {
-                setState(() => _lastElapsed = recvSw.elapsed);
-                notice(
-                  context,
-                  switch (result.state) {
-                    TransferState.completed =>
-                      'Saved ${result.fileName} (${(recvSw.elapsedMilliseconds / 1000).toStringAsFixed(1)}s)',
-                    TransferState.declined => 'Rejected ${result.fileName}',
-                    TransferState.cancelled => 'Transfer cancelled',
-                    _ => result.error ?? 'Receive ended',
-                  },
+                if (snap.aggregateSpeedBps > peakSpeedBps) {
+                  peakSpeedBps = snap.aggregateSpeedBps;
+                }
+                ref.read(transferSnapshotProvider.notifier).state = snap;
+              }
+            },
+          );
+          _activeReceiveEngine = engine;
+          engine
+              .receiveFile(
+                outputDir: outDir,
+                links: [link],
+                enableEncryption: true,
+                onApprovalRequest: _confirmIncomingFile,
+              )
+              .then((result) async {
+                recvSw.stop();
+                await _recordHistory(
+                  fileName: result.fileName ?? 'file',
+                  sizeBytes: result.totalBytes,
+                  direction: 'received',
+                  state: result.state,
+                  durationMs: recvSw.elapsedMilliseconds,
+                  peakBps: peakSpeedBps,
                 );
-              }
-            })
-            .whenComplete(() {
-              if (identical(_activeReceiveEngine, engine)) {
-                _activeReceiveEngine = null;
-              }
-            });
-      });
+                if (mounted) {
+                  setState(() => _lastElapsed = recvSw.elapsed);
+                  notice(
+                    context,
+                    switch (result.state) {
+                      TransferState.completed =>
+                        'Saved ${result.fileName} (${(recvSw.elapsedMilliseconds / 1000).toStringAsFixed(1)}s)',
+                      TransferState.declined => 'Rejected ${result.fileName}',
+                      TransferState.cancelled => 'Transfer cancelled',
+                      _ => result.error ?? 'Connection lost',
+                    },
+                  );
+                }
+              })
+              .whenComplete(() {
+                if (identical(_activeReceiveEngine, engine)) {
+                  _activeReceiveEngine = null;
+                }
+                if (_stopAfterActiveTransfer) {
+                  _stopAfterActiveTransfer = false;
+                  _stopReceiving();
+                }
+              });
+        },
+        onError: (_) {},
+      );
     } catch (e) {
       if (mounted) {
         notice(context, 'Could not start receiver: $e');
@@ -496,593 +667,677 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
     }
   }
 
+  Future<void> _stopReceiving() async {
+    _activeReceiveEngine?.cancel();
+    _activeReceiveEngine = null;
+    _activePairingToken = null;
+    _apInfo = null;
+    _apStarting = false;
+    await _receiverServer?.close();
+    _receiverServer = null;
+    ref.read(lanDiscoveryProvider).stopReceivingBeacon();
+    await LocalApBridge.stopTemporaryAp();
+    if (mounted) setState(() => receiving = false);
+  }
+
   @override
   Widget build(BuildContext context) {
     final config = ref.watch(transferConfigProvider);
     final snap = ref.watch(transferSnapshotProvider);
     final peers = ref.watch(discoveredPeersProvider).valueOrNull ?? const [];
-    final addrs = ref.watch(localAddressesProvider).valueOrNull;
     final caps = ref.watch(localCapabilitiesProvider).valueOrNull;
 
     final title = switch (_mode) {
       _ShareMode.landing => 'Direct Share',
-      _ShareMode.receive => 'Receive files',
-      _ShareMode.send => 'Send files',
+      _ShareMode.receive => 'Receive',
+      _ShareMode.send => 'Send',
     };
     final subtitle = switch (_mode) {
-      _ShareMode.landing =>
-        'Encrypted cross-platform sharing over Wi-Fi & USB.',
-      _ShareMode.receive =>
-        'Share your pairing link or stay visible on local Wi-Fi.',
-      _ShareMode.send => 'Pair with a link or pick a nearby ready receiver.',
+      _ShareMode.landing => 'Fast local sharing over Wi-Fi & USB.',
+      _ShareMode.receive => 'Scan QR or stay visible on local Wi-Fi.',
+      _ShareMode.send => 'Pick a nearby receiver or paste QR data.',
     };
 
-    return AppPage(
-      title: title,
-      subtitle: subtitle,
-      actions: [
-        if (_mode != _ShareMode.landing)
-          AppIconButton(
-            label: 'Back to Receive / Send',
-            icon: AppIcons.back,
-            onPressed: _backToLanding,
-          ),
-        if (_mode == _ShareMode.send)
-          AppIconButton(
-            label: scanning ? 'Scanning…' : 'Refresh devices',
-            icon: AppIcons.refresh,
-            onPressed: scanning
-                ? null
-                : () {
-                    _scanDevices();
-                    ref.invalidate(localAddressesProvider);
-                  },
-          )
-        else
-          AppIconButton(
-            label: 'Refresh hardware capabilities',
-            icon: AppIcons.refresh,
-            onPressed: () async {
-              await CapabilityCache.clear();
-              ref.invalidate(localCapabilitiesProvider);
-              ref.invalidate(localAddressesProvider);
-            },
-          ),
-      ],
-      children: [
-        if (_mode == _ShareMode.landing) ...[
-          // Primary two-option choice: Receive & Send
-          AppCard(
-            onTap: _enterReceiveMode,
-            padding: const EdgeInsets.all(Space.lg),
-            child: Row(
-              children: [
-                Container(
-                  width: 52,
-                  height: 52,
-                  decoration: BoxDecoration(
-                    color: context.tokens.mint.withValues(alpha: 0.25),
-                    borderRadius: Corners.thumb,
-                  ),
-                  child: Icon(
-                    AppIcons.download,
-                    color: context.colors.onSurface,
-                    size: 26,
-                  ),
-                ),
-                const SizedBox(width: Space.md),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Receive',
-                        style: context.type.titleLarge?.copyWith(
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        receiving
-                            ? 'Active · Waiting on port ${LanDiscovery.defaultTransferPort}'
-                            : 'Open receiver, create pairing link & accept files securely',
-                        style: context.mutedCaption,
-                      ),
-                    ],
-                  ),
-                ),
-                const Icon(AppIcons.forward, size: 20),
-              ],
+    return PopScope(
+      canPop: _mode == _ShareMode.landing,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _mode != _ShareMode.landing) {
+          _handleBack();
+        }
+      },
+      child: AppPage(
+        title: title,
+        subtitle: subtitle,
+        leading: _mode != _ShareMode.landing
+            ? AppIconButton(
+                label: 'Back to Direct Share',
+                icon: AppIcons.back,
+                onPressed: _handleBack,
+              )
+            : null,
+        actions: [
+          if (_mode == _ShareMode.send)
+            AppIconButton(
+              label: scanning ? 'Scanning…' : 'Refresh devices',
+              icon: AppIcons.refresh,
+              onPressed: scanning
+                  ? null
+                  : () {
+                      _scanDevices();
+                      ref.invalidate(localAddressesProvider);
+                    },
+            )
+          else if (_mode == _ShareMode.receive)
+            AppIconButton(
+              label: 'Refresh QR',
+              icon: AppIcons.refresh,
+              onPressed: () async {
+                await _refreshPairingToken();
+                if (Platform.isAndroid && (_apInfo == null || !_apInfo!.active)) {
+                  await _startTempAp();
+                }
+              },
+            )
+          else
+            AppIconButton(
+              label: 'Refresh capabilities',
+              icon: AppIcons.refresh,
+              onPressed: () async {
+                await CapabilityCache.clear();
+                ref.invalidate(localCapabilitiesProvider);
+                ref.invalidate(localAddressesProvider);
+              },
             ),
-          ),
-          AppCard(
-            onTap: _enterSendMode,
-            padding: const EdgeInsets.all(Space.lg),
-            child: Row(
-              children: [
-                Container(
-                  width: 52,
-                  height: 52,
-                  decoration: BoxDecoration(
-                    color: context.colors.primaryContainer,
-                    borderRadius: Corners.thumb,
+        ],
+        children: [
+          if (_mode == _ShareMode.landing) ...[
+            _buildCompactStrip(context, caps, config),
+            AppCard(
+              onTap: _enterReceiveMode,
+              padding: const EdgeInsets.all(Space.lg),
+              child: Row(
+                children: [
+                  Container(
+                    width: 48,
+                    height: 48,
+                    decoration: BoxDecoration(
+                      color: context.tokens.mint.withValues(alpha: 0.25),
+                      borderRadius: Corners.thumb,
+                    ),
+                    child: Icon(
+                      AppIcons.download,
+                      color: context.colors.onSurface,
+                      size: 24,
+                    ),
                   ),
-                  child: Icon(
-                    AppIcons.share,
-                    color: context.colors.onPrimaryContainer,
-                    size: 26,
-                  ),
-                ),
-                const SizedBox(width: Space.md),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Send',
-                        style: context.type.titleLarge?.copyWith(
-                          fontWeight: FontWeight.w600,
+                  const SizedBox(width: Space.md),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Receive',
+                          style: context.type.titleLarge?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        'Paste a pairing link or scan nearby devices to share',
-                        style: context.mutedCaption,
-                      ),
-                    ],
+                        const SizedBox(height: 2),
+                        Text(
+                          receiving
+                              ? 'Active · Port ${LanDiscovery.defaultTransferPort}'
+                              : 'Auto-starts temporary AP & pairing QR',
+                          style: context.mutedCaption,
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-                const Icon(AppIcons.forward, size: 20),
-              ],
+                  const Icon(AppIcons.forward, size: 20),
+                ],
+              ),
             ),
-          ),
-          if (caps != null) _buildCapabilitiesCard(context, caps),
-          if (snap.state != TransferState.idle) _buildProgressCard(context, snap),
-        ] else if (_mode == _ShareMode.receive) ...[
-          // Receive Mode
-          AppCard(
-            padding: const EdgeInsets.all(Space.md),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
+            AppCard(
+              onTap: _enterSendMode,
+              padding: const EdgeInsets.all(Space.lg),
+              child: Row(
+                children: [
+                  Container(
+                    width: 48,
+                    height: 48,
+                    decoration: BoxDecoration(
+                      color: context.colors.primaryContainer,
+                      borderRadius: Corners.thumb,
+                    ),
+                    child: Icon(
+                      AppIcons.share,
+                      color: context.colors.onPrimaryContainer,
+                      size: 24,
+                    ),
+                  ),
+                  const SizedBox(width: Space.md),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Send',
+                          style: context.type.titleLarge?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Discover nearby receivers or pair by QR data',
+                          style: context.mutedCaption,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Icon(AppIcons.forward, size: 20),
+                ],
+              ),
+            ),
+            if (snap.state != TransferState.idle) _buildProgressCard(context, snap),
+            _buildHistorySection(context),
+          ] else if (_mode == _ShareMode.receive) ...[
+            _buildCompactStrip(context, caps, config),
+            _buildApStatusBanner(context),
+            if (_activePairingToken != null)
+              AppCard(
+                padding: const EdgeInsets.all(Space.md),
+                child: Column(
                   children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: receiving
+                                ? context.tokens.mint
+                                : context.colors.outline,
+                          ),
+                        ),
+                        const SizedBox(width: Space.xs),
+                        Text(
+                          receiving
+                              ? 'Ready to receive · Port ${LanDiscovery.defaultTransferPort}'
+                              : 'Starting receiver…',
+                          style: context.type.labelLarge?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: Space.md),
                     Container(
-                      width: 44,
-                      height: 44,
+                      padding: const EdgeInsets.all(Space.sm),
                       decoration: BoxDecoration(
-                        color: receiving
-                            ? context.tokens.mint.withValues(alpha: 0.25)
-                            : context.colors.surfaceContainer,
-                        borderRadius: Corners.thumb,
+                        color: Colors.white,
+                        borderRadius: Corners.card,
                       ),
-                      child: Icon(
-                        receiving ? AppIcons.check : AppIcons.download,
-                        color: context.colors.onSurface,
+                      child: QrImageView(
+                        data: _activePairingToken!.toUriString(),
+                        version: QrVersions.auto,
+                        size: 200,
+                        backgroundColor: Colors.white,
+                        eyeStyle: const QrEyeStyle(
+                          eyeShape: QrEyeShape.square,
+                          color: Color(0xFF141218),
+                        ),
+                        dataModuleStyle: const QrDataModuleStyle(
+                          dataModuleShape: QrDataModuleShape.square,
+                          color: Color(0xFF141218),
+                        ),
                       ),
                     ),
-                    const SizedBox(width: Space.sm),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            receiving
-                                ? 'Ready to receive files'
-                                : 'Receiver stopped',
-                            style: context.type.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            receiving
-                                ? 'Listening on port ${LanDiscovery.defaultTransferPort} · AES-256-GCM'
-                                : 'Tap Start receiving to accept encrypted transfers',
-                            style: context.mutedCaption,
-                          ),
-                        ],
+                    const SizedBox(height: Space.sm),
+                    Text(
+                      _activePairingToken!.deviceName ?? _localDeviceName(),
+                      style: context.type.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
                       ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${_activePairingToken!.host}:${_activePairingToken!.port}'
+                      '${_apInfo?.active == true && _apInfo?.ssid != null ? ' · AP: ${_apInfo!.ssid}' : ''}',
+                      style: context.mutedCaption,
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: Space.sm),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        TextButton.icon(
+                          onPressed: () {
+                            Clipboard.setData(
+                              ClipboardData(
+                                text: _activePairingToken!.toUriString(),
+                              ),
+                            );
+                            notice(context, 'QR pairing data copied (3 min TTL)');
+                          },
+                          icon: const Icon(AppIcons.copy, size: 16),
+                          label: const Text('Copy QR data'),
+                        ),
+                        const SizedBox(width: Space.xs),
+                        TextButton.icon(
+                          onPressed: _refreshPairingToken,
+                          icon: const Icon(AppIcons.refresh, size: 16),
+                          label: const Text('New QR'),
+                        ),
+                      ],
                     ),
                   ],
                 ),
-                const SizedBox(height: Space.md),
-                SizedBox(
-                  height: Metrics.touch,
-                  child: AppButton(
-                    label: receiving ? 'Stop receiving' : 'Start receiving',
-                    icon: receiving ? AppIcons.close : AppIcons.download,
-                    secondary: receiving,
-                    onPressed: _toggleReceive,
+              ),
+            if (snap.state != TransferState.idle) _buildProgressCard(context, snap),
+          ] else ...[
+            _buildCompactStrip(context, caps, config),
+            if (snap.state != TransferState.idle) _buildProgressCard(context, snap),
+
+            // Nearby Devices (on-demand 4s scan)
+            AppCard(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: SectionHeader(
+                          'Nearby receivers',
+                          subtitle: scanning
+                              ? 'Scanning for 4s…'
+                              : peers.isEmpty
+                              ? 'Tap Refresh to find devices'
+                              : '${peers.length} found',
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: scanning ? null : _scanDevices,
+                        icon: scanning
+                            ? const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(AppIcons.refresh, size: 18),
+                        label: Text(scanning ? 'Scanning' : 'Refresh'),
+                      ),
+                    ],
                   ),
-                ),
-              ],
+                  if (scanning && peers.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: Space.sm),
+                      child: Row(
+                        children: [
+                          const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                          const SizedBox(width: Space.sm),
+                          Expanded(
+                            child: Text(
+                              'Looking for devices in Receive mode…',
+                              style: context.mutedCaption,
+                            ),
+                          ),
+                        ],
+                      ),
+                    )
+                  else if (peers.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: Space.xs),
+                      child: Text(
+                        'Open Direct Share → Receive on the other device, then tap Refresh.',
+                        style: context.mutedCaption,
+                      ),
+                    )
+                  else
+                    for (final p in peers) ...[
+                      Material(
+                        color: p.isReceiving
+                            ? context.tokens.mint.withValues(alpha: 0.12)
+                            : context.colors.surfaceContainer,
+                        borderRadius: Corners.card,
+                        clipBehavior: Clip.antiAlias,
+                        child: InkWell(
+                          onTap: () => _sendFileTo(p.host, p.port),
+                          child: Padding(
+                            padding: const EdgeInsets.all(Space.sm + 2),
+                            child: Row(
+                              children: [
+                                Container(
+                                  width: 40,
+                                  height: 40,
+                                  decoration: BoxDecoration(
+                                    color: p.isReceiving
+                                        ? context.tokens.mint
+                                              .withValues(alpha: 0.25)
+                                        : context.colors.surface,
+                                    borderRadius: Corners.thumb,
+                                  ),
+                                  child: Icon(
+                                    p.isReceiving
+                                        ? AppIcons.download
+                                        : AppIcons.share,
+                                    size: 20,
+                                    color: context.colors.onSurface,
+                                  ),
+                                ),
+                                const SizedBox(width: Space.sm),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        p.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: context.type.bodyLarge?.copyWith(
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                      Text(
+                                        '${p.isReceiving ? 'Ready · ' : ''}${p.host}'
+                                        '${p.maxEstimatedMbps != null ? ' · ~${(caps != null ? (p.maxEstimatedMbps! < caps.estimatedMaxMbps ? p.maxEstimatedMbps! : caps.estimatedMaxMbps) : p.maxEstimatedMbps!).round()} MB/s' : ''}',
+                                        style: context.mutedCaption,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: Space.xs),
+                                FilledButton(
+                                  onPressed: () => _sendFileTo(p.host, p.port),
+                                  child: const Text('Send'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: Space.xs),
+                    ],
+                ],
+              ),
             ),
-          ),
-          if (receiving && _activePairingToken != null)
+
+            // QR Pairing Data / Direct IP
             AppCard(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   const SectionHeader(
-                    'Secure pairing link',
-                    subtitle:
-                        'Share this temporary link (expires in 3 min). Private hotspot requires OS approval.',
+                    'Pair by QR data or IP',
+                    subtitle: 'Auto-joins temporary AP when supported',
                   ),
-                  Container(
-                    padding: const EdgeInsets.all(Space.sm),
-                    decoration: BoxDecoration(
-                      color: context.colors.surfaceContainer,
-                      borderRadius: Corners.thumb,
-                    ),
-                    child: Text(
-                      _activePairingToken!.toUriString(),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: context.type.bodySmall?.copyWith(
-                        fontFamily: 'monospace',
-                      ),
-                    ),
+                  AppTextField(
+                    label: 'QR pairing data',
+                    hint: 'vaulty://ds1?...',
+                    controller: pairCtrl,
                   ),
                   const SizedBox(height: Space.sm),
-                  AppButton(
-                    label: 'Copy pairing link',
-                    icon: AppIcons.share,
-                    secondary: true,
-                    onPressed: () {
-                      Clipboard.setData(
-                        ClipboardData(text: _activePairingToken!.toUriString()),
-                      );
-                      notice(context, 'Pairing link copied (valid for 3 minutes)');
-                    },
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Expanded(
+                        flex: 2,
+                        child: AppTextField(
+                          label: 'Host IP',
+                          hint: '192.168.x.x or 127.0.0.1',
+                          controller: hostCtrl,
+                        ),
+                      ),
+                      const SizedBox(width: Space.sm),
+                      SizedBox(
+                        width: 108,
+                        child: AppTextField(
+                          label: 'Port',
+                          hint: '45789',
+                          controller: portCtrl,
+                          keyboardType: TextInputType.number,
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: Space.xs),
+                  const SizedBox(height: Space.md),
+                  SizedBox(
+                    height: Metrics.touch,
+                    child: AppButton(
+                      label: 'Select file & send',
+                      icon: AppIcons.share,
+                      onPressed: () {
+                        final rawPair = pairCtrl.text.trim();
+                        if (rawPair.isNotEmpty) {
+                          final token = PairingToken.tryParse(rawPair);
+                          if (token == null) {
+                            notice(context, 'Invalid QR pairing data.');
+                            return;
+                          }
+                          _sendWithPairingToken(token);
+                          return;
+                        }
+                        final host = hostCtrl.text.trim();
+                        final port =
+                            int.tryParse(portCtrl.text.trim()) ??
+                            LanDiscovery.defaultTransferPort;
+                        if (host.isEmpty) {
+                          notice(
+                            context,
+                            'Enter a host IP or paste QR pairing data.',
+                          );
+                          return;
+                        }
+                        _sendFileTo(host, port);
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// Minimalistic single inline strip replacing separate speed & medium cards.
+  Widget _buildCompactStrip(
+    BuildContext context,
+    DeviceCapabilities? caps,
+    TransferConfig config,
+  ) => Wrap(
+    spacing: Space.xs,
+    runSpacing: Space.xxs,
+    crossAxisAlignment: WrapCrossAlignment.center,
+    children: [
+      if (caps != null)
+        StatusPill(
+          '~${caps.estimatedMaxMbps.round()} MB/s · ${caps.hasUsb3 ? 'USB 3' : 'USB 2'}',
+          tone: caps.hasUsb3 ? StatusTone.healthy : StatusTone.neutral,
+        ),
+      AppChip(
+        label: 'Wi-Fi',
+        selected: config.wifiEnabled,
+        onTap: () => ref.read(transferConfigProvider.notifier).state = config
+            .copyWith(wifiEnabled: !config.wifiEnabled),
+      ),
+      AppChip(
+        label: 'USB',
+        selected: config.usbEnabled,
+        onTap: () => ref.read(transferConfigProvider.notifier).state = config
+            .copyWith(usbEnabled: !config.usbEnabled),
+      ),
+      AppChip(
+        label: 'Turbo',
+        selected: config.turboWireSpeed,
+        onTap: () => ref.read(transferConfigProvider.notifier).state = config
+            .copyWith(turboWireSpeed: !config.turboWireSpeed),
+      ),
+      AppChip(
+        label: 'Compress',
+        selected: config.autoCompress,
+        onTap: () => ref.read(transferConfigProvider.notifier).state = config
+            .copyWith(autoCompress: !config.autoCompress),
+      ),
+    ],
+  );
+
+  Widget _buildApStatusBanner(BuildContext context) {
+    if (_apStarting) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: Space.xs),
+        child: Row(
+          children: [
+            const SizedBox(
+              width: 14,
+              height: 14,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+            const SizedBox(width: Space.xs),
+            Text('Starting temporary Wi-Fi AP…', style: context.mutedCaption),
+          ],
+        ),
+      );
+    }
+    final info = _apInfo;
+    if (info == null) return const SizedBox.shrink();
+    if (info.active) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: Space.xs),
+        child: Row(
+          children: [
+            Icon(AppIcons.check, size: 16, color: context.tokens.mint),
+            const SizedBox(width: Space.xs),
+            Expanded(
+              child: Text(
+                'Temp AP: ${info.ssid ?? 'Vaulty-Direct'}'
+                '${info.password != null && info.password!.isNotEmpty ? ' · Pass: ${info.password}' : ''}',
+                style: context.mutedCaption,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+    if (info.errorCode == 'UNSUPPORTED') {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: Space.xs),
+        child: Text(
+          'Desktop mode: share via same Wi-Fi, system hotspot, or USB.',
+          style: context.mutedCaption,
+        ),
+      );
+    }
+    final settingsKind =
+        info.errorCode == 'PERMISSION_DENIED' ? 'permissions' : 'hotspot';
+    return AppCard(
+      padding: const EdgeInsets.all(Space.sm + 2),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(AppIcons.warning, color: context.colors.error, size: 20),
+          const SizedBox(width: Space.xs),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  info.errorMessage ?? 'Temporary AP unavailable.',
+                  style: context.type.bodySmall,
+                ),
+                const SizedBox(height: Space.xs),
+                Wrap(
+                  spacing: Space.xs,
+                  children: [
+                    TextButton(
+                      onPressed: () => LocalApBridge.openSettings(settingsKind),
+                      child: const Text('Open settings'),
+                    ),
+                    TextButton(
+                      onPressed: _startTempAp,
+                      child: const Text('Retry'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHistorySection(BuildContext context) {
+    if (_history.isEmpty) return const SizedBox.shrink();
+    return AppCard(
+      padding: const EdgeInsets.all(Space.md),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Recent transfers',
+                  style: context.type.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              TextButton.icon(
+                onPressed: _clearHistory,
+                icon: Icon(
+                  AppIcons.trash,
+                  size: 16,
+                  color: context.colors.error,
+                ),
+                label: Text(
+                  'Clear',
+                  style: TextStyle(color: context.colors.error),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: Space.xs),
+          for (final h in _history.take(8))
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Row(
+                children: [
+                  Icon(
+                    h.direction == 'sent' ? AppIcons.share : AppIcons.download,
+                    size: 16,
+                    color: h.status == 'completed'
+                        ? context.tokens.mint
+                        : context.colors.error,
+                  ),
+                  const SizedBox(width: Space.xs),
+                  Expanded(
+                    child: Text(
+                      h.fileName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: context.type.bodyMedium,
+                    ),
+                  ),
+                  const SizedBox(width: Space.xs),
                   Text(
-                    'Session: ${_activePairingToken!.sessionId.substring(0, 12)}… · Host: ${_activePairingToken!.host}:${_activePairingToken!.port}',
+                    '${bytesLabel(h.sizeBytes)} · '
+                    '${h.status == 'completed' && h.durationMs > 0 ? '${(h.durationMs / 1000).toStringAsFixed(1)}s' : h.status}',
                     style: context.mutedCaption,
                   ),
                 ],
               ),
             ),
-          if (snap.state != TransferState.idle) _buildProgressCard(context, snap),
-          if (caps != null) _buildCapabilitiesCard(context, caps),
-        ] else ...[
-          // Send Mode
-          if (snap.state != TransferState.idle) _buildProgressCard(context, snap),
-
-          // Option 1: Nearby Devices (on-demand 4s scan)
-          AppCard(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: SectionHeader(
-                        'Nearby devices',
-                        subtitle: scanning
-                            ? 'Scanning Wi-Fi for 4 seconds…'
-                            : peers.isEmpty
-                            ? 'Tap Refresh to scan nearby receivers'
-                            : '${peers.length} found · receivers shown first',
-                      ),
-                    ),
-                    TextButton.icon(
-                      onPressed: scanning ? null : _scanDevices,
-                      icon: scanning
-                          ? const SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(AppIcons.refresh, size: 18),
-                      label: Text(scanning ? 'Scanning' : 'Refresh'),
-                    ),
-                  ],
-                ),
-                if (scanning && peers.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: Space.sm),
-                    child: Row(
-                      children: [
-                        const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        ),
-                        const SizedBox(width: Space.sm),
-                        Expanded(
-                          child: Text(
-                            'Looking for devices waiting to receive…',
-                            style: context.mutedCaption,
-                          ),
-                        ),
-                      ],
-                    ),
-                  )
-                else if (peers.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: Space.sm),
-                    child: Text(
-                      'No devices found yet. Open Direct Share → Receive on the other device, then press Refresh.',
-                      style: context.mutedCaption,
-                    ),
-                  )
-                else
-                  for (final p in peers) ...[
-                    Material(
-                      color: p.isReceiving
-                          ? context.tokens.mint.withValues(alpha: 0.12)
-                          : context.colors.surfaceContainer,
-                      borderRadius: Corners.card,
-                      clipBehavior: Clip.antiAlias,
-                      child: InkWell(
-                        onTap: () => _sendFileTo(p.host, p.port),
-                        child: Padding(
-                          padding: const EdgeInsets.all(Space.sm + 2),
-                          child: Row(
-                            children: [
-                              Container(
-                                width: 44,
-                                height: 44,
-                                decoration: BoxDecoration(
-                                  color: p.isReceiving
-                                      ? context.tokens.mint
-                                            .withValues(alpha: 0.25)
-                                      : context.colors.surface,
-                                  borderRadius: Corners.thumb,
-                                ),
-                                child: Icon(
-                                  p.isReceiving
-                                      ? AppIcons.download
-                                      : AppIcons.share,
-                                  color: context.colors.onSurface,
-                                ),
-                              ),
-                              const SizedBox(width: Space.sm),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      p.name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: context.type.bodyLarge?.copyWith(
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 2),
-                                    Text(
-                                      p.isReceiving
-                                          ? 'Ready to receive · ${p.host}'
-                                          : '${p.host}:${p.port}',
-                                      style: context.mutedCaption,
-                                    ),
-                                    if (p.maxEstimatedMbps != null) ...[
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        'Est: ~${(caps != null ? (p.maxEstimatedMbps! < caps.estimatedMaxMbps ? p.maxEstimatedMbps! : caps.estimatedMaxMbps) : p.maxEstimatedMbps!).round()} MB/s${p.hasUsb3 ? ' · USB 3.0' : ''}${p.cpuCores != null ? ' · ${p.cpuCores} cores' : ''}',
-                                        style: context.type.labelSmall?.copyWith(
-                                          color: context.colors.primary,
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                              ),
-                              const SizedBox(width: Space.xs),
-                              FilledButton(
-                                onPressed: () => _sendFileTo(p.host, p.port),
-                                child: const Text('Send'),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: Space.xs),
-                  ],
-              ],
-            ),
-          ),
-
-          // Option 2: Pairing Link / Manual IP / USB Tunnel
-          AppCard(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const SectionHeader(
-                  'Pair by link or IP / USB',
-                  subtitle: 'Use when Wi-Fi blocks broadcast discovery',
-                ),
-                AppTextField(
-                  label: 'Pairing link (vaulty://ds1?...)',
-                  hint: 'Paste link copied from receiver',
-                  controller: pairCtrl,
-                ),
-                const SizedBox(height: Space.sm),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Expanded(
-                      flex: 2,
-                      child: AppTextField(
-                        label: 'Host IP',
-                        hint: '192.168.1.x or 127.0.0.1',
-                        controller: hostCtrl,
-                      ),
-                    ),
-                    const SizedBox(width: Space.sm),
-                    SizedBox(
-                      width: 108,
-                      child: AppTextField(
-                        label: 'Port',
-                        hint: '45789',
-                        controller: portCtrl,
-                        keyboardType: TextInputType.number,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: Space.md),
-                SizedBox(
-                  height: Metrics.touch,
-                  child: AppButton(
-                    label: 'Select file & send',
-                    icon: AppIcons.share,
-                    onPressed: () {
-                      final rawPair = pairCtrl.text.trim();
-                      if (rawPair.isNotEmpty) {
-                        final token = PairingToken.tryParse(rawPair);
-                        if (token == null) {
-                          notice(context, 'Invalid pairing link.');
-                          return;
-                        }
-                        if (token.isExpired) {
-                          notice(
-                            context,
-                            'Pairing link expired. Generate a fresh link on the receiver.',
-                          );
-                          return;
-                        }
-                        _sendFileTo(token.host, token.port);
-                        return;
-                      }
-                      final host = hostCtrl.text.trim();
-                      final port =
-                          int.tryParse(portCtrl.text.trim()) ??
-                          LanDiscovery.defaultTransferPort;
-                      if (host.isEmpty) {
-                        notice(
-                          context,
-                          'Enter a target IP address or paste a pairing link.',
-                        );
-                        return;
-                      }
-                      _sendFileTo(host, port);
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          // Active Mediums
-          AppCard(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const SectionHeader(
-                  'Active mediums',
-                  subtitle: 'Combine independent links for higher throughput',
-                ),
-                Wrap(
-                  spacing: Space.xs,
-                  runSpacing: Space.xs,
-                  children: [
-                    AppChip(
-                      label: 'Wi-Fi LAN',
-                      selected: config.wifiEnabled,
-                      onTap: () => ref
-                          .read(transferConfigProvider.notifier)
-                          .state = config.copyWith(
-                        wifiEnabled: !config.wifiEnabled,
-                      ),
-                    ),
-                    AppChip(
-                      label: 'USB',
-                      selected: config.usbEnabled,
-                      onTap: () => ref
-                          .read(transferConfigProvider.notifier)
-                          .state = config.copyWith(
-                        usbEnabled: !config.usbEnabled,
-                      ),
-                    ),
-                    AppChip(
-                      label: config.turboWireSpeed
-                          ? 'Turbo (Wire Speed)'
-                          : 'Full E2EE (Slower)',
-                      selected: config.turboWireSpeed,
-                      onTap: () => ref
-                          .read(transferConfigProvider.notifier)
-                          .state = config.copyWith(
-                        turboWireSpeed: !config.turboWireSpeed,
-                      ),
-                    ),
-                    AppChip(
-                      label: 'Auto-compress',
-                      selected: config.autoCompress,
-                      onTap: () => ref
-                          .read(transferConfigProvider.notifier)
-                          .state = config.copyWith(
-                        autoCompress: !config.autoCompress,
-                      ),
-                    ),
-                  ],
-                ),
-                if (addrs != null) ...[
-                  const SizedBox(height: Space.sm),
-                  Text(
-                    'This device · LAN: ${(addrs['lan'] ?? []).join(', ').ifEmpty('none')} · USB: ${(addrs['usb'] ?? []).join(', ').ifEmpty('adb reverse')}',
-                    style: context.mutedCaption,
-                  ),
-                ],
-              ],
-            ),
-          ),
         ],
-      ],
+      ),
     );
   }
-
-  Widget _buildCapabilitiesCard(BuildContext context, DeviceCapabilities caps) =>
-      AppCard(
-        padding: const EdgeInsets.all(Space.md),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(AppIcons.check, color: context.tokens.mint, size: 20),
-                const SizedBox(width: Space.xs),
-                Expanded(
-                  child: Text(
-                    'Est. local speed: ~${caps.estimatedMaxMbps.round()} MB/s',
-                    style: context.type.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-                StatusPill(
-                  caps.hasUsb3 ? 'USB 3.0' : 'USB 2.0',
-                  tone: caps.hasUsb3
-                      ? StatusTone.healthy
-                      : StatusTone.neutral,
-                ),
-              ],
-            ),
-            const SizedBox(height: Space.xs),
-            Wrap(
-              spacing: Space.xs,
-              runSpacing: Space.xxs,
-              children: [
-                StatusPill('${caps.cpuCores} cores'),
-                StatusPill('${caps.recommendedStreams} streams'),
-                StatusPill(
-                  '${caps.recommendedChunkBytes ~/ (1024 * 1024)} MB chunks',
-                ),
-                const StatusPill('AES-256-GCM', tone: StatusTone.healthy),
-                if (caps.lanAddresses.isNotEmpty)
-                  const StatusPill('Wi-Fi LAN', tone: StatusTone.healthy)
-                else
-                  const StatusPill('Wi-Fi unavailable'),
-              ],
-            ),
-          ],
-        ),
-      );
 
   Widget _buildProgressCard(BuildContext context, TransferSnapshot snap) {
     final isIndeterminate =
@@ -1176,14 +1431,14 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                 snap.state == TransferState.completed) ...[
               const SizedBox(height: Space.xs),
               Text(
-                'Saved to: ${snap.outputPath}',
+                'Saved: ${snap.outputPath}',
                 style: context.mutedCaption,
               ),
             ],
             if (snap.pairingPin != null) ...[
               const SizedBox(height: Space.xs),
               Text(
-                'Encrypted (AES-256-GCM) · Verify PIN ${snap.pairingPin}',
+                'Verify PIN ${snap.pairingPin}',
                 style: context.type.labelSmall?.copyWith(
                   color: context.colors.primary,
                   fontWeight: FontWeight.w600,
@@ -1245,7 +1500,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                 _mode == _ShareMode.send) ...[
               const SizedBox(height: Space.sm),
               AppButton(
-                label: 'Restart transfer',
+                label: 'Retry transfer',
                 icon: AppIcons.refresh,
                 secondary: true,
                 onPressed: () => _sendFileTo(_lastTarget!.$1, _lastTarget!.$2),
@@ -1282,8 +1537,4 @@ class _InfoRow extends StatelessWidget {
       ),
     ],
   );
-}
-
-extension _IfEmpty on String {
-  String ifEmpty(String fallback) => isEmpty ? fallback : this;
 }

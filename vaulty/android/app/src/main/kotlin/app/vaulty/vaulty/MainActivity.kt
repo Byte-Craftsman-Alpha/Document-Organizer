@@ -1,15 +1,30 @@
 package app.vaulty.vaulty
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import java.io.ByteArrayOutputStream
+import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
+import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSpecifier
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.Parcelable
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.webkit.MimeTypeMap
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -32,6 +47,11 @@ import org.json.JSONObject
 class MainActivity : FlutterFragmentActivity() {
     private var channel: MethodChannel? = null
     private var renewalChannel: MethodChannel? = null
+    private var apChannel: MethodChannel? = null
+    private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
+    private var apNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var pendingApResult: MethodChannel.Result? = null
+    private val wifiPermRequestCode = 45789
     private var openRenewals = false
     private val worker = Executors.newSingleThreadExecutor()
     private val root get() = File(filesDir, "incoming-encrypted").apply { mkdirs() }
@@ -78,6 +98,41 @@ class MainActivity : FlutterFragmentActivity() {
     }
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
+        apChannel = MethodChannel(engine.dartExecutor.binaryMessenger, "app.vaulty/ap").also { bridge ->
+            bridge.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "startAp" -> startLocalHotspot(result)
+                    "stopAp" -> {
+                        stopLocalHotspot()
+                        result.success(null)
+                    }
+                    "connectAp" -> {
+                        val ssid = call.argument<String>("ssid") ?: ""
+                        val pwd = call.argument<String>("password") ?: ""
+                        connectToTempAp(ssid, pwd, result)
+                    }
+                    "openSettings" -> {
+                        val kind = call.argument<String>("kind") ?: "wifi"
+                        val intent = when (kind) {
+                            "hotspot" -> Intent(Settings.ACTION_WIRELESS_SETTINGS)
+                            "permissions" -> Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:$packageName")
+                            )
+                            else -> Intent(Settings.ACTION_WIFI_SETTINGS)
+                        }
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        try {
+                            startActivity(intent)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
         renewalChannel=MethodChannel(engine.dartExecutor.binaryMessenger,"app.vaulty/renewals").also { bridge ->
             bridge.setMethodCallHandler { call,result ->
                 if(call.method=="takeOpen") {val open=openRenewals;openRenewals=false;result.success(open)}
@@ -395,6 +450,181 @@ class MainActivity : FlutterFragmentActivity() {
                     pendingChangedNotification = true
                 }
             } catch (_: Exception) {}
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == wifiPermRequestCode) {
+            val cb = pendingApResult
+            pendingApResult = null
+            if (cb == null) return
+            val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+            if (granted) {
+                startLocalHotspot(cb)
+            } else {
+                cb.success(
+                    mapOf(
+                        "ok" to false,
+                        "code" to "PERMISSION_DENIED",
+                        "message" to "Allow Nearby Wi-Fi / Location permission in Settings to create a temporary AP."
+                    )
+                )
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        stopLocalHotspot()
+        super.onDestroy()
+    }
+
+    private fun stopLocalHotspot() {
+        try {
+            hotspotReservation?.close()
+        } catch (_: Exception) {}
+        hotspotReservation = null
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.bindProcessToNetwork(null)
+            apNetworkCallback?.let { cm.unregisterNetworkCallback(it) }
+        } catch (_: Exception) {}
+        apNetworkCallback = null
+    }
+
+    private fun requiredApPermission(): String =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.NEARBY_WIFI_DEVICES
+        } else {
+            Manifest.permission.ACCESS_FINE_LOCATION
+        }
+
+    private fun startLocalHotspot(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            result.success(mapOf("ok" to false, "code" to "UNSUPPORTED", "message" to "Temporary AP requires Android 8.0 or newer."))
+            return
+        }
+        val perm = requiredApPermission()
+        if (ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED) {
+            pendingApResult = result
+            ActivityCompat.requestPermissions(this, arrayOf(perm), wifiPermRequestCode)
+            return
+        }
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            hotspotReservation?.let { res ->
+                val ssid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    res.softApConfiguration.ssid ?: "Vaulty-Direct"
+                } else {
+                    @Suppress("DEPRECATION")
+                    res.wifiConfiguration?.SSID?.trim('"') ?: "Vaulty-Direct"
+                }
+                val pwd = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    res.softApConfiguration.passphrase ?: ""
+                } else {
+                    @Suppress("DEPRECATION")
+                    res.wifiConfiguration?.preSharedKey?.trim('"') ?: ""
+                }
+                result.success(mapOf("ok" to true, "ssid" to ssid, "password" to pwd))
+                return
+            }
+            wm.startLocalOnlyHotspot(
+                object : WifiManager.LocalOnlyHotspotCallback() {
+                    override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation) {
+                        hotspotReservation = reservation
+                        val ssid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            reservation.softApConfiguration.ssid ?: "Vaulty-Direct"
+                        } else {
+                            @Suppress("DEPRECATION")
+                            reservation.wifiConfiguration?.SSID?.trim('"') ?: "Vaulty-Direct"
+                        }
+                        val pwd = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            reservation.softApConfiguration.passphrase ?: ""
+                        } else {
+                            @Suppress("DEPRECATION")
+                            reservation.wifiConfiguration?.preSharedKey?.trim('"') ?: ""
+                        }
+                        runOnUiThread {
+                            result.success(mapOf("ok" to true, "ssid" to ssid, "password" to pwd))
+                        }
+                    }
+
+                    override fun onFailed(reason: Int) {
+                        val (code, msg) = when (reason) {
+                            ERROR_TETHERING_DISALLOWED -> "CONFLICT" to "Mobile Hotspot is blocking temporary AP. Turn off Hotspot in Settings and retry."
+                            ERROR_INCOMPATIBLE_MODE -> "CONFLICT" to "Another Wi-Fi hotspot or Wi-Fi Direct session is already active. Turn it off in Settings."
+                            ERROR_NO_CHANNEL -> "ERROR" to "No Wi-Fi channel available right now."
+                            else -> "ERROR" to "Temporary AP could not start (code $reason)."
+                        }
+                        runOnUiThread {
+                            result.success(mapOf("ok" to false, "code" to code, "message" to msg))
+                        }
+                    }
+
+                    override fun onStopped() {
+                        hotspotReservation = null
+                    }
+                },
+                Handler(Looper.getMainLooper())
+            )
+        } catch (se: SecurityException) {
+            result.success(
+                mapOf(
+                    "ok" to false,
+                    "code" to "PERMISSION_DENIED",
+                    "message" to "Allow Nearby Wi-Fi / Location permission in Settings to create a temporary AP."
+                )
+            )
+        } catch (e: Exception) {
+            result.success(
+                mapOf(
+                    "ok" to false,
+                    "code" to "CONFLICT",
+                    "message" to (e.message ?: "Turn off Mobile Hotspot or enable Wi-Fi, then try again.")
+                )
+            )
+        }
+    }
+
+    private fun connectToTempAp(ssid: String, password: String, result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || ssid.isBlank()) {
+            result.success(false)
+            return
+        }
+        try {
+            val spec = WifiNetworkSpecifier.Builder()
+                .setSsid(ssid)
+                .apply { if (password.isNotEmpty()) setWpa2Passphrase(password) }
+                .build()
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .setNetworkSpecifier(spec)
+                .build()
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            var replied = false
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    cm.bindProcessToNetwork(network)
+                    if (!replied) {
+                        replied = true
+                        runOnUiThread { result.success(true) }
+                    }
+                }
+                override fun onUnavailable() {
+                    if (!replied) {
+                        replied = true
+                        runOnUiThread { result.success(false) }
+                    }
+                }
+            }
+            apNetworkCallback = cb
+            cm.requestNetwork(req, cb)
+        } catch (_: Exception) {
+            result.success(false)
         }
     }
 }

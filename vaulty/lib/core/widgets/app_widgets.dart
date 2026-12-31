@@ -792,11 +792,13 @@ class AppPage extends StatelessWidget {
     required this.title,
     this.subtitle,
     this.actions = const [],
+    this.leading,
     required this.children,
     this.onRefresh,
   });
   final String title;
   final String? subtitle;
+  final Widget? leading;
   final List<Widget> actions, children;
   final Future<void> Function()? onRefresh;
   @override
@@ -842,7 +844,11 @@ class AppPage extends StatelessWidget {
       scroll = RefreshIndicator.noSpinner(onRefresh: onRefresh!, child: scroll);
     }
     return Scaffold(
-      appBar: AppBar(title: const AppText('vaulty'), actions: actions),
+      appBar: AppBar(
+        leading: leading,
+        title: const AppText('vaulty'),
+        actions: actions,
+      ),
       body: SafeArea(top: false, child: scroll),
     );
   }

@@ -1,0 +1,96 @@
+import 'dart:io';
+import 'package:flutter/services.dart';
+
+class LocalApInfo {
+  const LocalApInfo({
+    required this.active,
+    this.ssid,
+    this.password,
+    this.errorCode,
+    this.errorMessage,
+  });
+
+  final bool active;
+  final String? ssid;
+  final String? password;
+  /// 'CONFLICT' | 'PERMISSION_DENIED' | 'UNSUPPORTED' | 'ERROR'
+  final String? errorCode;
+  final String? errorMessage;
+}
+
+/// Bridges native temporary Wi-Fi Access Point (`LocalOnlyHotspot` on Android),
+/// conflict detection, and direct OS settings launchers.
+class LocalApBridge {
+  static const _ch = MethodChannel('app.vaulty/ap');
+
+  static Future<LocalApInfo> startTemporaryAp() async {
+    if (!Platform.isAndroid) {
+      return const LocalApInfo(
+        active: false,
+        errorCode: 'UNSUPPORTED',
+        errorMessage:
+            'Automatic temporary AP is Android-only. Both devices can connect over shared Wi-Fi, USB, or system hotspot.',
+      );
+    }
+    try {
+      final res = await _ch.invokeMapMethod<String, dynamic>('startAp');
+      if (res == null) {
+        return const LocalApInfo(
+          active: false,
+          errorCode: 'ERROR',
+          errorMessage: 'No response from Wi-Fi service.',
+        );
+      }
+      if (res['ok'] == true) {
+        return LocalApInfo(
+          active: true,
+          ssid: res['ssid'] as String?,
+          password: res['password'] as String?,
+        );
+      }
+      return LocalApInfo(
+        active: false,
+        errorCode: res['code'] as String? ?? 'ERROR',
+        errorMessage: res['message'] as String? ?? 'Could not start temporary AP.',
+      );
+    } on PlatformException catch (e) {
+      return LocalApInfo(
+        active: false,
+        errorCode: e.code,
+        errorMessage: e.message ?? 'Could not start temporary AP.',
+      );
+    }
+  }
+
+  static Future<void> stopTemporaryAp() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod<void>('stopAp');
+    } catch (_) {}
+  }
+
+  /// Connects sender to receiver's temporary AP via `WifiNetworkSpecifier` (Android 10+).
+  static Future<bool> connectToAp({
+    required String ssid,
+    required String password,
+  }) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final ok = await _ch.invokeMethod<bool>('connectAp', {
+        'ssid': ssid,
+        'password': password,
+      });
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Opens the relevant OS Wi-Fi / Hotspot / App Permissions settings page.
+  static Future<void> openSettings(String kind) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod<void>('openSettings', {'kind': kind});
+    } catch (_) {}
+  }
+}

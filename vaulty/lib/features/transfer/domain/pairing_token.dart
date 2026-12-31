@@ -13,6 +13,8 @@ class PairingToken {
     required this.expiresAtMs,
     required this.authNonce,
     this.deviceName,
+    this.apSsid,
+    this.apPassword,
   });
 
   static const scheme = 'vaulty';
@@ -26,6 +28,8 @@ class PairingToken {
   final int expiresAtMs;
   final String authNonce;
   final String? deviceName;
+  final String? apSsid;
+  final String? apPassword;
 
   bool get isExpired => DateTime.now().millisecondsSinceEpoch >= expiresAtMs;
 
@@ -33,6 +37,8 @@ class PairingToken {
     required String host,
     required int port,
     String? deviceName,
+    String? apSsid,
+    String? apPassword,
     Duration ttl = defaultTtl,
   }) {
     final rng = Random.secure();
@@ -48,6 +54,8 @@ class PairingToken {
       expiresAtMs: DateTime.now().add(ttl).millisecondsSinceEpoch,
       authNonce: hex(16),
       deviceName: deviceName,
+      apSsid: apSsid,
+      apPassword: apPassword,
     );
   }
 
@@ -62,6 +70,8 @@ class PairingToken {
       'exp': '$expiresAtMs',
       'n': authNonce,
       if (deviceName != null && deviceName!.isNotEmpty) 'name': deviceName!,
+      if (apSsid != null && apSsid!.isNotEmpty) 'ssid': apSsid!,
+      if (apPassword != null && apPassword!.isNotEmpty) 'psk': apPassword!,
     },
   ).toString();
 
@@ -87,6 +97,8 @@ class PairingToken {
         expiresAtMs: exp,
         authNonce: n,
         deviceName: q['name'],
+        apSsid: q['ssid'],
+        apPassword: q['psk'],
       );
     } catch (_) {
       return null;

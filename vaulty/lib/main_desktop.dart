@@ -5,10 +5,14 @@ import 'core/theme/app_theme.dart';
 import 'core/widgets/app_widgets.dart';
 import 'features/settings/providers/settings_providers.dart';
 import 'features/settings/providers/ui_preferences.dart';
+import 'features/transfer/data/capability_cache.dart';
+import 'features/transfer/data/transfer_history.dart';
+import 'features/transfer/providers/transfer_providers.dart';
 import 'features/transfer/screens/transfer_screen.dart';
 
 /// Standalone Desktop GUI entrypoint (Linux AppImage / Windows single-file EXE).
-/// Runs completely offline with zero Android-only plugins or Google Sign-In required.
+/// Runs completely offline using the exact same Direct Share Receive / Send flow,
+/// scannable QR pairing, compact telemetry strip, and transfer history.
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   PaintingBinding.instance.imageCache
@@ -60,7 +64,9 @@ class _DesktopShellState extends ConsumerState<_DesktopShell> {
 
   @override
   Widget build(BuildContext context) {
-    final wide = MediaQuery.sizeOf(context).width >= 720;
+    final width = MediaQuery.sizeOf(context).width;
+    final wide = width >= 720;
+    final extended = width >= 1024;
     final body = IndexedStack(
       index: _tab,
       children: const [
@@ -75,7 +81,7 @@ class _DesktopShellState extends ConsumerState<_DesktopShell> {
           children: [
             NavigationRail(
               selectedIndex: _tab,
-              extended: MediaQuery.sizeOf(context).width >= 1024,
+              extended: extended,
               onDestinationSelected: (i) => setState(() => _tab = i),
               leading: Padding(
                 padding: const EdgeInsets.symmetric(vertical: Space.md),
@@ -85,9 +91,9 @@ class _DesktopShellState extends ConsumerState<_DesktopShell> {
                     Icon(
                       AppIcons.documentsActive,
                       color: context.colors.primary,
-                      size: 28,
+                      size: 26,
                     ),
-                    if (MediaQuery.sizeOf(context).width >= 1024) ...[
+                    if (extended) ...[
                       const SizedBox(width: Space.xs),
                       Text(
                         'vaulty',
@@ -145,9 +151,11 @@ class _DesktopSettingsTab extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final ui = ref.watch(uiPreferencesProvider);
     final currentTheme = ref.watch(themeModeProvider);
+    final caps = ref.watch(localCapabilitiesProvider).valueOrNull;
+
     return AppPage(
-      title: 'Desktop Settings',
-      subtitle: 'Standalone Vaulty Direct Share for Linux & Windows.',
+      title: 'Settings',
+      subtitle: 'Vaulty Desktop Direct Share for Linux & Windows.',
       children: [
         AppCard(
           child: Column(
@@ -194,18 +202,81 @@ class _DesktopSettingsTab extends ConsumerWidget {
             ],
           ),
         ),
+        AppCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const SectionHeader(
+                'Transfer data',
+                subtitle: 'Manage cached hardware info and transfer history.',
+              ),
+              if (caps != null) ...[
+                Wrap(
+                  spacing: Space.xs,
+                  runSpacing: Space.xxs,
+                  children: [
+                    StatusPill('${caps.cpuCores} cores'),
+                    StatusPill(
+                      caps.hasUsb3 ? 'USB 3.0' : 'USB 2.0',
+                      tone: caps.hasUsb3
+                          ? StatusTone.healthy
+                          : StatusTone.neutral,
+                    ),
+                    StatusPill('~${caps.estimatedMaxMbps.round()} MB/s est.'),
+                  ],
+                ),
+                const SizedBox(height: Space.md),
+              ],
+              Wrap(
+                spacing: Space.sm,
+                runSpacing: Space.xs,
+                children: [
+                  AppButton(
+                    label: 'Refresh capabilities',
+                    icon: AppIcons.refresh,
+                    secondary: true,
+                    onPressed: () async {
+                      await CapabilityCache.clear();
+                      ref.invalidate(localCapabilitiesProvider);
+                      if (context.mounted) {
+                        notice(context, 'Hardware capabilities refreshed');
+                      }
+                    },
+                  ),
+                  AppButton(
+                    label: 'Delete history',
+                    icon: AppIcons.trash,
+                    danger: true,
+                    onPressed: () async {
+                      final ok = await AppDialog.confirm(
+                        context,
+                        title: 'Delete transfer history?',
+                        message:
+                            'Removes all recent Direct Share records from this computer.',
+                        confirmLabel: 'Delete',
+                        destructive: true,
+                      );
+                      if (!ok) return;
+                      await TransferHistory.clear();
+                      if (context.mounted) {
+                        notice(context, 'Transfer history deleted');
+                      }
+                    },
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
         const AppCard(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              SectionHeader('About Vaulty Desktop'),
+              SectionHeader('Maximum speed tips'),
               AppText(
-                'Standalone single-file GUI for high-speed multi-path Direct Share across Android, Linux, and Windows. '
-                'No IDE, compiler, or external runtime installation required.',
-              ),
-              SizedBox(height: Space.sm),
-              AppText(
-                'Tip: Keep both devices on the same 5 GHz / 6 GHz Wi-Fi (or use USB adb reverse tcp:45789 tcp:45789) for maximum bonded speed.',
+                '• Connect over 5 GHz / 6 GHz Wi-Fi, Ethernet, or USB 3.0 (adb reverse tcp:45789 tcp:45789).\n'
+                '• Keep Turbo & Compress enabled for peak hardware wire speed.\n'
+                '• On desktop, Receive uses your active LAN/Ethernet/hotspot connection instead of Android LocalOnlyHotspot.',
               ),
             ],
           ),
