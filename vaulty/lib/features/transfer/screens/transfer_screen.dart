@@ -27,7 +27,8 @@ class TransferScreen extends ConsumerStatefulWidget {
   ConsumerState<TransferScreen> createState() => _TransferScreenState();
 }
 
-class _TransferScreenState extends ConsumerState<TransferScreen> {
+class _TransferScreenState extends ConsumerState<TransferScreen>
+    with WidgetsBindingObserver {
   final hostCtrl = TextEditingController();
   final portCtrl = TextEditingController(
     text: '${LanDiscovery.defaultTransferPort}',
@@ -45,7 +46,11 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
   PairingToken? _activePairingToken;
   LocalApInfo? _apInfo;
   bool _apStarting = false;
+  bool _apSuspendedInBackground = false;
+  bool _appInBackground = false;
   bool _stopAfterActiveTransfer = false;
+  int _lastNotifMs = 0;
+  TransferState? _lastNotifState;
   bool receiving = false;
   bool scanning = false;
   double peakSpeedBps = 0;
@@ -56,6 +61,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _loadDeviceName();
       _loadHistory();
@@ -63,13 +69,91 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      _appInBackground = true;
+      // Turn off Temporary AP when idle and user leaves the app.
+      if (!_isTransferActive &&
+          _activeReceiveEngine == null &&
+          _activeSendEngine == null &&
+          !_apStarting &&
+          _apInfo?.active == true) {
+        _apSuspendedInBackground = true;
+        _apInfo = null;
+        LocalApBridge.stopTemporaryAp();
+      }
+    } else if (state == AppLifecycleState.resumed) {
+      _appInBackground = false;
+      if (_apSuspendedInBackground &&
+          _mode == _ShareMode.receive &&
+          receiving &&
+          !_stopAfterActiveTransfer &&
+          !_apStarting) {
+        _apSuspendedInBackground = false;
+        _startTempAp();
+      }
+    }
+  }
+
+  void _syncTransferNotification(
+    TransferSnapshot snap, {
+    required bool isSender,
+  }) {
+    final name = snap.fileName ?? 'file';
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final stateChanged = snap.state != _lastNotifState;
+    if (snap.state == TransferState.completed ||
+        snap.state == TransferState.cancelled ||
+        snap.state == TransferState.failed ||
+        snap.state == TransferState.declined) {
+      _lastNotifState = snap.state;
+      _lastNotifMs = now;
+      final title = switch (snap.state) {
+        TransferState.completed => isSender ? 'Sent $name' : 'Saved $name',
+        TransferState.declined => 'Transfer rejected',
+        TransferState.cancelled => 'Transfer cancelled',
+        _ => 'Transfer failed',
+      };
+      final text = switch (snap.state) {
+        TransferState.completed =>
+          '${bytesLabel(snap.totalBytes)} · Verified & complete',
+        _ => snap.error ?? _stateLabel(snap.state),
+      };
+      LocalApBridge.finishTransferNotification(title: title, text: text);
+      return;
+    }
+    if (!stateChanged && now - _lastNotifMs < 350) return;
+    _lastNotifState = snap.state;
+    _lastNotifMs = now;
+    final pct = (snap.progress * 100).round().clamp(0, 100);
+    final verb = isSender ? 'Sending' : 'Receiving';
+    final speed = snap.aggregateSpeedBps > 0
+        ? ' · ${bytesLabel(snap.aggregateSpeedBps.round())}/s'
+        : '';
+    final indeterminate =
+        snap.state == TransferState.preparing ||
+        snap.state == TransferState.waitingApproval ||
+        snap.state == TransferState.reconstructing ||
+        snap.state == TransferState.verifying;
+    LocalApBridge.updateTransferNotification(
+      title: '$verb $name',
+      text: indeterminate ? _stateLabel(snap.state) : '$pct%$speed',
+      progress: pct,
+      indeterminate: indeterminate,
+    );
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _disposeScanner();
-    _activeSendEngine?.cancel();
-    _activeReceiveEngine?.cancel();
-    _receiverServer?.close();
-    ref.read(lanDiscoveryProvider).stop();
-    LocalApBridge.stopTemporaryAp();
+    final active =
+        _activeSendEngine != null || _activeReceiveEngine != null;
+    if (!active) {
+      _receiverServer?.close();
+      LocalApBridge.stopTemporaryAp();
+      LocalApBridge.clearTransferNotification();
+    }
     hostCtrl.dispose();
     portCtrl.dispose();
     super.dispose();
@@ -641,6 +725,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
 
       final sendEngine = MultiPathEngine(
         onSnapshot: (snap) {
+          _syncTransferNotification(snap, isSender: true);
           if (mounted) {
             if (snap.aggregateSpeedBps > peakSpeedBps) {
               peakSpeedBps = snap.aggregateSpeedBps;
@@ -760,6 +845,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
           final recvSw = Stopwatch()..start();
           final engine = MultiPathEngine(
             onSnapshot: (snap) {
+              _syncTransferNotification(snap, isSender: false);
               if (mounted) {
                 if (snap.aggregateSpeedBps > peakSpeedBps) {
                   peakSpeedBps = snap.aggregateSpeedBps;
@@ -805,7 +891,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen> {
                 if (identical(_activeReceiveEngine, engine)) {
                   _activeReceiveEngine = null;
                 }
-                if (_stopAfterActiveTransfer) {
+                if (_stopAfterActiveTransfer || _appInBackground) {
                   _stopAfterActiveTransfer = false;
                   _stopReceiving();
                 }

@@ -103,4 +103,43 @@ class LocalApBridge {
       return null;
     }
   }
+
+  /// Shows or updates an ongoing foreground transfer progress notification on Android.
+  static Future<void> updateTransferNotification({
+    required String title,
+    required String text,
+    required int progress,
+    required bool indeterminate,
+  }) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod<void>('updateTransferNotif', {
+        'title': title,
+        'text': text,
+        'progress': progress,
+        'indeterminate': indeterminate,
+      });
+    } catch (_) {}
+  }
+
+  /// Replaces the foreground progress notification with a dismissible result summary.
+  static Future<void> finishTransferNotification({
+    required String title,
+    required String text,
+  }) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod<void>('finishTransferNotif', {
+        'title': title,
+        'text': text,
+      });
+    } catch (_) {}
+  }
+
+  static Future<void> clearTransferNotification() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod<void>('clearTransferNotif');
+    } catch (_) {}
+  }
 }

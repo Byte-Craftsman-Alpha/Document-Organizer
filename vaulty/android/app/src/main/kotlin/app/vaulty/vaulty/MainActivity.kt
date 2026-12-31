@@ -103,6 +103,28 @@ class MainActivity : FlutterFragmentActivity() {
                 when (call.method) {
                     "startAp" -> startLocalHotspot(result)
                     "detectHardware" -> result.success(detectHardwareCaps())
+                    "updateTransferNotif" -> {
+                        TransferForegroundService.update(
+                            applicationContext,
+                            call.argument<String>("title") ?: "Direct Share",
+                            call.argument<String>("text") ?: "Transferring…",
+                            call.argument<Int>("progress") ?: 0,
+                            call.argument<Boolean>("indeterminate") ?: true,
+                        )
+                        result.success(null)
+                    }
+                    "finishTransferNotif" -> {
+                        TransferForegroundService.finish(
+                            applicationContext,
+                            call.argument<String>("title") ?: "Direct Share",
+                            call.argument<String>("text") ?: "Transfer finished",
+                        )
+                        result.success(null)
+                    }
+                    "clearTransferNotif" -> {
+                        TransferForegroundService.clear(applicationContext)
+                        result.success(null)
+                    }
                     "stopAp" -> {
                         stopLocalHotspot()
                         result.success(null)
