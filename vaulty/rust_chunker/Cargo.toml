@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 aes-gcm = "0.10"
 direct_share_core = { path = "../../direct_share_core/crates/core" }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 sha2 = "0.10"
 
 [profile.release]

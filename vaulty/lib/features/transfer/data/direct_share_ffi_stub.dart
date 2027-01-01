@@ -43,6 +43,7 @@ class DirectShareFfi {
   int dpCapabilities() => 0;
   bool get hasHwAes => false;
   bool get hasHwSha256 => false;
+  bool get hasDpV2 => false;
   bool get isFullyAccelerated => false;
 
   int protocolVersion() => 1;
@@ -142,10 +143,10 @@ class DirectShareFfi {
     required int totalChunks,
     required Uint8List sessionKey,
     required bool encryptChunks,
-    required bool autoCompress,
+    required int compressMode,
     Uint8List? initialBitmask,
     int streamCount = 4,
-    int perStreamInflight = 2,
+    int perStreamInflight = 4,
     int? socketBufBytes,
   }) => 0;
 

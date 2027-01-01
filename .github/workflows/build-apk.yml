@@ -47,6 +47,28 @@ jobs:
           cache: true
           cache-key: 'flutter-:os:-:channel:-:version:-:arch:-:hash:'
 
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Build Rust Background Libraries for Android (arm64-v8a .so)
+        run: |
+          cargo test --manifest-path direct_share_core/Cargo.toml
+          cargo test --manifest-path vaulty/rust_chunker/Cargo.toml
+          NDK_DIR=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n1)
+          echo "Using Android NDK: $NDK_DIR"
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          export RUSTFLAGS="--cfg aes_armv8 --cfg polyval_armv8"
+          cargo build --release --target aarch64-linux-android --manifest-path direct_share_core/Cargo.toml -p direct_share_core
+          cargo build --release --target aarch64-linux-android --manifest-path vaulty/rust_chunker/Cargo.toml
+          mkdir -p vaulty/android/app/src/main/jniLibs/arm64-v8a
+          cp direct_share_core/target/aarch64-linux-android/release/libdirect_share_core.so vaulty/android/app/src/main/jniLibs/arm64-v8a/
+          cp vaulty/rust_chunker/target/aarch64-linux-android/release/libvaulty_rust_chunker.so vaulty/android/app/src/main/jniLibs/arm64-v8a/
+          ls -lh vaulty/android/app/src/main/jniLibs/arm64-v8a/
+
       - name: Verify Flutter Environment
         run: flutter --version
 

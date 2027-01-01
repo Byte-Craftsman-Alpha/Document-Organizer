@@ -1,26 +1,36 @@
 //! Native multi-threaded, zero-copy TCP + file data plane for Vaulty Direct Share.
 //!
-//! Keeps 100% of Vaulty's Flutter/Dart UI, discovery, QR pairing, and approval UX
-//! unchanged while moving the hot data path completely out of Dart:
-//! `read_at` → `fast_chunk_hash_64` → entropy probe → in-place LZ4 → hardware
-//! `AES-256-GCM` → tuned OS `TcpStream` (`SO_SNDBUF`/`SO_RCVBUF`, `TCP_NODELAY`)
-//! → lock-free parallel `write_at` reconstruction.
+//! Features:
+//! - Multi-medium simultaneous striping across comma-separated target hosts (e.g. Wi-Fi + USB)
+//! - Full-duplex pipelined writer + ACK-reader threads with EWMA speed tracking & tail hedging
+//! - Coalesced `write_vectored` (`IoSlice`) writes + `SO_SNDBUF`/`SO_RCVBUF` + `TCP_NODELAY`
+//! - Linux/Android `posix_fallocate` contiguous preallocation + single `sync_data()` barrier
+//! - Linux/Android `sendfile(2)` zero-copy fast path for raw unencrypted Turbo chunks
+//! - Single-pass `fast_chunk_hash_64` + entropy probe + in-place `LZ4` (fast/mid links)
+//!   or pure-Rust `Deflate` (`flate2`/`miniz_oxide`, slow `< 25 MB/s` links)
+//! - Runtime hardware-accelerated `AES-256-GCM` (`AES-NI`/`PCLMULQDQ` on x86_64,
+//!   `ARMv8 AES`+`PMULL` on Android/Linux aarch64 via `getauxval`)
 
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
-use direct_share_core::compression::{is_likely_compressible, lz4_compress_block_into, lz4_decompress_block_into};
+use direct_share_core::compression::{
+    is_likely_compressible, lz4_compress_block_into, lz4_decompress_block_into,
+};
 use direct_share_core::fast_chunk_hash_64;
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
+use flate2::Compression;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
-use std::ffi::{CStr, c_void};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{c_void, CStr};
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::raw::c_char;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DP_MAGIC: &[u8; 4] = b"VDP1";
 const FRAME_MAGIC0: u8 = 0x56; // 'V'
@@ -45,6 +55,13 @@ pub const STATE_FAILED: u64 = 4;
 
 const FLAG_RAW: u32 = 0;
 const FLAG_LZ4: u32 = 1;
+const FLAG_DEFLATE: u32 = 2;
+
+/// `compress_mode`: `0 = None`, `1 = LZ4`, `2 = Deflate (slow links < 25 MB/s)`.
+const COMP_NONE: i32 = 0;
+#[cfg(test)]
+const COMP_LZ4: i32 = 1;
+const COMP_DEFLATE: i32 = 2;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -63,6 +80,7 @@ struct SharedState {
     state: AtomicU64,
     paused: AtomicBool,
     cancelled: AtomicBool,
+    synced: AtomicBool,
     bytes_done: AtomicU64,
     chunks_done: AtomicU64,
     wire_bytes: AtomicU64,
@@ -87,6 +105,7 @@ impl SharedState {
             state: AtomicU64::new(STATE_RUNNING),
             paused: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            synced: AtomicBool::new(false),
             bytes_done: AtomicU64::new(0),
             chunks_done: AtomicU64::new(0),
             wire_bytes: AtomicU64::new(0),
@@ -95,6 +114,16 @@ impl SharedState {
             retries: AtomicU64::new(0),
             error_code: AtomicU64::new(0),
             bitmask,
+        }
+    }
+
+    fn sync_once(&self, file: &File) {
+        if self
+            .synced
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let _ = file.sync_data();
         }
     }
 
@@ -175,7 +204,12 @@ fn build_nonce(stream_id: u16, counter: u64, is_sender: bool) -> [u8; 12] {
 }
 
 #[inline]
-fn encode_frame_header(out: &mut [u8; FRAME_HDR_LEN], frame_type: u8, payload_len: usize, nonce: &[u8; 12]) {
+fn encode_frame_header(
+    out: &mut [u8; FRAME_HDR_LEN],
+    frame_type: u8,
+    payload_len: usize,
+    nonce: &[u8; 12],
+) {
     out[0] = FRAME_MAGIC0;
     out[1] = FRAME_MAGIC1;
     out[2] = FRAME_VERSION;
@@ -215,6 +249,107 @@ fn decode_chunk_header(buf: &[u8]) -> Option<(u32, u64, u64, u32, u32)> {
     let orig_len = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]);
     let flags = u32::from_be_bytes([buf[24], buf[25], buf[26], buf[27]]);
     Some((idx, off, hash, orig_len, flags))
+}
+
+/// Coalesces `hdr` + `body` into a single `write_vectored` syscall (handles short writes).
+fn write_vectored_all(stream: &mut TcpStream, mut hdr: &[u8], mut body: &[u8]) -> std::io::Result<()> {
+    while !hdr.is_empty() || !body.is_empty() {
+        let res = if hdr.is_empty() {
+            stream.write(body)
+        } else if body.is_empty() {
+            stream.write(hdr)
+        } else {
+            let bufs = [IoSlice::new(hdr), IoSlice::new(body)];
+            stream.write_vectored(&bufs)
+        };
+        match res {
+            Ok(0) => return Err(std::io::Error::new(ErrorKind::WriteZero, "socket closed")),
+            Ok(n) => {
+                if n <= hdr.len() {
+                    hdr = &hdr[n..];
+                } else {
+                    let rem = n - hdr.len();
+                    hdr = &[];
+                    body = &body[rem..];
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn preallocate_file(file: &File, file_size: u64) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn posix_fallocate(fd: i32, offset: i64, len: i64) -> i32;
+    }
+    if file_size > 0 && file_size <= i64::MAX as u64 {
+        let rc = unsafe { posix_fallocate(file.as_raw_fd(), 0, file_size as i64) };
+        if rc == 0 {
+            return Ok(());
+        }
+    }
+    file.set_len(file_size)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn preallocate_file(file: &File, file_size: u64) -> std::io::Result<()> {
+    file.set_len(file_size)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn hint_readahead(file: &File, file_size: u64) {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    const POSIX_FADV_WILLNEED: i32 = 3;
+    if file_size > 0 && file_size <= i64::MAX as u64 {
+        unsafe {
+            posix_fadvise(file.as_raw_fd(), 0, file_size as i64, POSIX_FADV_WILLNEED);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn hint_readahead(_file: &File, _file_size: u64) {}
+
+/// Zero-copy kernel `sendfile(2)` helper (bypasses userspace→kernel socket copy for raw chunks).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn send_file_range_raw(
+    stream: &mut TcpStream,
+    file: &File,
+    hdr: &[u8],
+    offset: u64,
+    len: usize,
+) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn sendfile(out_fd: i32, in_fd: i32, offset: *mut i64, count: usize) -> isize;
+    }
+    stream.write_all(hdr)?;
+    let out_fd = stream.as_raw_fd();
+    let in_fd = file.as_raw_fd();
+    let mut off = offset as i64;
+    let mut rem = len;
+    while rem > 0 {
+        let n = unsafe { sendfile(out_fd, in_fd, &mut off, rem) };
+        if n > 0 {
+            rem -= n as usize;
+        } else if n == 0 {
+            return Err(std::io::Error::new(ErrorKind::WriteZero, "sendfile eof"));
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -306,12 +441,7 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::R
     use std::os::unix::fs::FileExt;
     while !buf.is_empty() {
         match file.read_at(buf, offset) {
-            Ok(0) => {
-                return Err(std::io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "short read",
-                ));
-            }
+            Ok(0) => return Err(std::io::Error::new(ErrorKind::UnexpectedEof, "short read")),
             Ok(n) => {
                 offset += n as u64;
                 let tmp = buf;
@@ -352,10 +482,7 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::R
     while !buf.is_empty() {
         let n = file.seek_read(buf, offset)?;
         if n == 0 {
-            return Err(std::io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "short read",
-            ));
+            return Err(std::io::Error::new(ErrorKind::UnexpectedEof, "short read"));
         }
         offset += n as u64;
         let tmp = buf;
@@ -381,7 +508,6 @@ fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result
     Ok(())
 }
 
-/// Reads exactly `buf.len()` bytes while checking `shared.cancelled` on timeout.
 fn read_exact_cancellable(
     stream: &mut TcpStream,
     buf: &mut [u8],
@@ -389,13 +515,13 @@ fn read_exact_cancellable(
 ) -> Result<bool, std::io::Error> {
     let mut off = 0usize;
     while off < buf.len() {
-        if shared.cancelled.load(Ordering::Acquire) || shared.state.load(Ordering::Acquire) >= STATE_COMPLETED {
+        if shared.cancelled.load(Ordering::Acquire)
+            || shared.state.load(Ordering::Acquire) >= STATE_COMPLETED
+        {
             return Ok(false);
         }
         match stream.read(&mut buf[off..]) {
-            Ok(0) => {
-                return Err(std::io::Error::new(ErrorKind::UnexpectedEof, "eof"));
-            }
+            Ok(0) => return Err(std::io::Error::new(ErrorKind::UnexpectedEof, "eof")),
             Ok(n) => off += n,
             Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
                 continue;
@@ -418,7 +544,7 @@ fn send_ack_frame(
 ) -> std::io::Result<()> {
     *ack_counter += 1;
     let nonce = build_nonce(stream_id, *ack_counter, false);
-    let mut body = [0u8; 21]; // 5B plaintext + optional 16B tag
+    let mut body = [0u8; 21];
     body[0..4].copy_from_slice(&chunk_idx.to_be_bytes());
     body[4] = status;
     let payload_len = if let Some(c) = cipher {
@@ -432,26 +558,94 @@ fn send_ack_frame(
     };
     let mut hdr = [0u8; FRAME_HDR_LEN];
     encode_frame_header(&mut hdr, frame_type, payload_len, &nonce);
-    stream.write_all(&hdr)?;
-    stream.write_all(&body[..payload_len])
+    write_vectored_all(stream, &hdr, &body[..payload_len])
+}
+
+struct InFlightMeta {
+    owner: u16,
+    started: Instant,
+    bytes: usize,
 }
 
 struct SenderQueue {
     pending: VecDeque<usize>,
-    in_flight: HashMap<usize, u16>,
+    in_flight: HashMap<usize, Vec<InFlightMeta>>,
+    hedged: HashSet<usize>,
     stream_inflight: HashMap<u16, usize>,
+    stream_ewma_bps: HashMap<u16, f64>,
     acked: Vec<bool>,
     acked_count: usize,
     active_streams: usize,
+}
+
+impl SenderQueue {
+    fn pick_tail_hedge(&mut self, stream_id: u16, total_chunks: usize) -> Option<usize> {
+        // Only hedge when primary queue is drained and > 1 stream is alive.
+        if !self.pending.is_empty() || self.active_streams < 2 || self.acked_count >= total_chunks {
+            return None;
+        }
+        let my_bps = self
+            .stream_ewma_bps
+            .get(&stream_id)
+            .copied()
+            .unwrap_or(20.0 * 1024.0 * 1024.0)
+            .max(512.0 * 1024.0);
+        let now = Instant::now();
+        let mut best: Option<(usize, f64)> = None;
+        for (&idx, flights) in &self.in_flight {
+            if self.acked[idx] || self.hedged.contains(&idx) {
+                continue;
+            }
+            if flights.iter().any(|f| f.owner == stream_id) {
+                continue;
+            }
+            let Some(first) = flights.first() else {
+                continue;
+            };
+            let elapsed = now.duration_since(first.started).as_secs_f64();
+            if elapsed < 0.030 {
+                continue;
+            }
+            let owner_bps = self
+                .stream_ewma_bps
+                .get(&first.owner)
+                .copied()
+                .unwrap_or(10.0 * 1024.0 * 1024.0)
+                .max(256.0 * 1024.0);
+            let owner_rem = ((first.bytes as f64) / owner_bps - elapsed).max(0.0);
+            let my_eta = (first.bytes as f64) / my_bps;
+            if my_eta * 1.35 < owner_rem && best.map(|(_, s)| owner_rem > s).unwrap_or(true) {
+                best = Some((idx, owner_rem));
+            }
+        }
+        if let Some((idx, _)) = best {
+            let sz = self
+                .in_flight
+                .get(&idx)
+                .and_then(|v| v.first())
+                .map(|f| f.bytes)
+                .unwrap_or(0);
+            self.hedged.insert(idx);
+            self.in_flight.entry(idx).or_default().push(InFlightMeta {
+                owner: stream_id,
+                started: now,
+                bytes: sz,
+            });
+            *self.stream_inflight.entry(stream_id).or_insert(0) += 1;
+            return Some(idx);
+        }
+        None
+    }
 }
 
 /// Returns capability bitmask:
 /// - bit 0 (1): native multi-threaded TCP/file data plane available
 /// - bit 1 (2): hardware AES acceleration detected (`AES-NI` / ARMv8 `AES`+`PMULL`)
 /// - bit 2 (4): hardware SHA-256 acceleration detected (`SHA-NI` / ARMv8 `SHA2`)
+/// - bit 3 (8): Deflate slow-link codec + multi-host striping + tail hedging supported (`dp v2`)
 #[no_mangle]
 pub extern "C" fn vaulty_dp_capabilities() -> u32 {
-    let mut caps = 1u32;
+    let mut caps = 1u32 | 8u32;
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
         if std::arch::is_x86_feature_detected!("aes")
@@ -523,7 +717,7 @@ pub unsafe extern "C" fn vaulty_dp_recv_start(
     let Ok(file) = OpenOptions::new().create(true).write(true).open(dest_path) else {
         return std::ptr::null_mut();
     };
-    if file.set_len(file_size).is_err() {
+    if preallocate_file(&file, file_size).is_err() {
         return std::ptr::null_mut();
     }
     let file = Arc::new(file);
@@ -540,15 +734,13 @@ pub unsafe extern "C" fn vaulty_dp_recv_start(
     *out_port_ptr = local_addr.port();
 
     let shared = Arc::new(SharedState::new(total_chunks, init_bm));
-    // Pre-populate already-verified chunks/bytes from resume checkpoint.
     let mut pre_chunks = 0u64;
     let mut pre_bytes = 0u64;
     for i in 0..total_chunks {
         if shared.bitmask[i].load(Ordering::Relaxed) == 1 {
             pre_chunks += 1;
             let start = (i as u64) * (chunk_size as u64);
-            let len = file_size.saturating_sub(start).min(chunk_size as u64);
-            pre_bytes += len;
+            pre_bytes += file_size.saturating_sub(start).min(chunk_size as u64);
         }
     }
     shared.chunks_done.store(pre_chunks, Ordering::Relaxed);
@@ -583,7 +775,10 @@ pub unsafe extern "C" fn vaulty_dp_recv_start(
                     let file_w = Arc::clone(&file);
                     workers.push(thread::spawn(move || {
                         let mut hs = [0u8; 38];
-                        if !matches!(read_exact_cancellable(&mut stream, &mut hs, &shared_w), Ok(true)) {
+                        if !matches!(
+                            read_exact_cancellable(&mut stream, &mut hs, &shared_w),
+                            Ok(true)
+                        ) {
                             return;
                         }
                         if &hs[0..4] != DP_MAGIC || !ct_eq(&hs[4..36], &auth_token) {
@@ -612,8 +807,7 @@ pub unsafe extern "C" fn vaulty_dp_recv_start(
                             }
                             match read_exact_cancellable(&mut stream, &mut hdr, &shared_w) {
                                 Ok(true) => {}
-                                Ok(false) => break,
-                                Err(_) => break,
+                                _ => break,
                             }
                             if hdr[0] != FRAME_MAGIC0
                                 || hdr[1] != FRAME_MAGIC1
@@ -633,15 +827,17 @@ pub unsafe extern "C" fn vaulty_dp_recv_start(
                             if wire_buf.len() < payload_len {
                                 wire_buf.resize(payload_len, 0);
                             }
-                            if payload_len > 0 {
-                                match read_exact_cancellable(
-                                    &mut stream,
-                                    &mut wire_buf[..payload_len],
-                                    &shared_w,
-                                ) {
-                                    Ok(true) => {}
-                                    _ => break,
-                                }
+                            if payload_len > 0
+                                && !matches!(
+                                    read_exact_cancellable(
+                                        &mut stream,
+                                        &mut wire_buf[..payload_len],
+                                        &shared_w,
+                                    ),
+                                    Ok(true)
+                                )
+                            {
+                                break;
                             }
                             shared_w
                                 .wire_bytes
@@ -651,7 +847,7 @@ pub unsafe extern "C" fn vaulty_dp_recv_start(
                                 if shared_w.chunks_done.load(Ordering::Acquire)
                                     >= total_chunks as u64
                                 {
-                                    let _ = file_w.sync_data();
+                                    shared_w.sync_once(&file_w);
                                     shared_w.state.store(STATE_COMPLETED, Ordering::Release);
                                 }
                                 break;
@@ -665,15 +861,17 @@ pub unsafe extern "C" fn vaulty_dp_recv_start(
                                     break;
                                 }
                                 let ct_len = payload_len - 16;
-                                let (ct_slice, tag_slice) = wire_buf[..payload_len].split_at_mut(ct_len);
+                                let (ct_slice, tag_slice) =
+                                    wire_buf[..payload_len].split_at_mut(ct_len);
                                 let tag = Tag::from_slice(tag_slice);
-                                let res = c.decrypt_in_place_detached(
+                                if c.decrypt_in_place_detached(
                                     Nonce::from_slice(&nonce),
                                     &[frame_type],
                                     ct_slice,
                                     tag,
-                                );
-                                if res.is_err() {
+                                )
+                                .is_err()
+                                {
                                     break;
                                 }
                                 ct_len
@@ -722,9 +920,32 @@ pub unsafe extern "C" fn vaulty_dp_recv_start(
                                 if plain_buf.len() < orig_len {
                                     plain_buf.resize(orig_len, 0);
                                 }
-                                if lz4_decompress_block_into(body, &mut plain_buf[..orig_len], orig_len)
-                                    .is_err()
+                                if lz4_decompress_block_into(
+                                    body,
+                                    &mut plain_buf[..orig_len],
+                                    orig_len,
+                                )
+                                .is_err()
                                 {
+                                    let _ = send_ack_frame(
+                                        &mut stream,
+                                        cipher.as_ref(),
+                                        stream_id,
+                                        &mut ack_counter,
+                                        FT_NACK,
+                                        idx,
+                                        1,
+                                    );
+                                    continue;
+                                }
+                                shared_w.compressed_chunks.fetch_add(1, Ordering::Relaxed);
+                                &plain_buf[..orig_len]
+                            } else if flags == FLAG_DEFLATE {
+                                if plain_buf.len() < orig_len {
+                                    plain_buf.resize(orig_len, 0);
+                                }
+                                let mut dec = DeflateDecoder::new(body);
+                                if dec.read_exact(&mut plain_buf[..orig_len]).is_err() {
                                     let _ = send_ack_frame(
                                         &mut stream,
                                         cipher.as_ref(),
@@ -784,7 +1005,7 @@ pub unsafe extern "C" fn vaulty_dp_recv_start(
                                 let done =
                                     shared_w.chunks_done.fetch_add(1, Ordering::AcqRel) + 1;
                                 if done >= total_chunks as u64 {
-                                    let _ = file_w.sync_data();
+                                    shared_w.sync_once(&file_w);
                                     shared_w.state.store(STATE_COMPLETED, Ordering::Release);
                                 }
                             }
@@ -806,7 +1027,7 @@ pub unsafe extern "C" fn vaulty_dp_recv_start(
                     }));
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(12));
+                    thread::sleep(Duration::from_millis(8));
                 }
                 Err(_) => break,
             }
@@ -829,7 +1050,34 @@ pub unsafe extern "C" fn vaulty_dp_recv_start(
     }))
 }
 
-/// Starts a native Rust multi-stream sender connecting `stream_count` TCP pipes to `host:port`.
+fn connect_dp_stream(
+    addr: SocketAddr,
+    auth_token: [u8; 32],
+    stream_id: u16,
+    socket_buf_bytes: i32,
+) -> Option<(u16, TcpStream)> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(750)).ok()?;
+    tune_tcp_stream(&stream, socket_buf_bytes);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let mut hs = [0u8; 38];
+    hs[0..4].copy_from_slice(DP_MAGIC);
+    hs[4..36].copy_from_slice(&auth_token);
+    hs[36..38].copy_from_slice(&stream_id.to_be_bytes());
+    stream.write_all(&hs).ok()?;
+    let mut resp = [0u8; 1];
+    stream.read_exact(&mut resp).ok()?;
+    if resp[0] != 0 {
+        return None;
+    }
+    Some((stream_id, stream))
+}
+
+/// Starts a native Rust multi-stream sender striping across **all** comma-separated hosts
+/// in `host_ptr` (e.g. `"192.168.31.214,127.0.0.1"` for simultaneous Wi-Fi + USB!).
+///
+/// `auto_compress`: `0 = None`, `1 = LZ4`, `2 = Deflate (slow links < 25 MB/s)`.
 #[no_mangle]
 pub unsafe extern "C" fn vaulty_dp_send_start(
     src_path_ptr: *const c_char,
@@ -858,7 +1106,7 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
     {
         return std::ptr::null_mut();
     }
-    let (Ok(src_path), Ok(host)) = (
+    let (Ok(src_path), Ok(host_csv)) = (
         CStr::from_ptr(src_path_ptr).to_str(),
         CStr::from_ptr(host_ptr).to_str(),
     ) else {
@@ -876,15 +1124,26 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
     let Ok(file) = File::open(src_path) else {
         return std::ptr::null_mut();
     };
+    hint_readahead(&file, file_size);
     let file = Arc::new(file);
 
-    let addrs: Vec<SocketAddr> = match (host, port).to_socket_addrs() {
-        Ok(it) => it.collect(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let Some(target_addr) = addrs.first().copied() else {
+    // Resolve all unique target endpoints (comma-separated, e.g. Wi-Fi LAN + USB adb reverse).
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+    let mut seen_hosts = HashSet::new();
+    for raw in host_csv.split(',') {
+        let h = raw.trim();
+        if h.is_empty() || !seen_hosts.insert(h.to_string()) {
+            continue;
+        }
+        if let Ok(mut iter) = (h, port).to_socket_addrs() {
+            if let Some(a) = iter.next() {
+                addrs.push(a);
+            }
+        }
+    }
+    if addrs.is_empty() {
         return std::ptr::null_mut();
-    };
+    }
 
     let shared = Arc::new(SharedState::new(total_chunks, init_bm));
     let wake = Arc::new(Condvar::new());
@@ -916,33 +1175,24 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
         }));
     }
 
+    // Round-robin streams across all resolved hosts and connect in parallel.
     let wanted = stream_count.clamp(1, 8) as usize;
     let inflight_cap = per_stream_inflight.clamp(1, 16) as usize;
-    let mut connected: Vec<(u16, TcpStream)> = Vec::with_capacity(wanted);
-    for i in 0..wanted {
-        let stream_id = (i + 1) as u16;
-        let Ok(mut stream) =
-            TcpStream::connect_timeout(&target_addr, Duration::from_millis(1200))
-        else {
-            continue;
-        };
-        tune_tcp_stream(&stream, socket_buf_bytes);
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-
-        let mut hs = [0u8; 38];
-        hs[0..4].copy_from_slice(DP_MAGIC);
-        hs[4..36].copy_from_slice(&auth_token);
-        hs[36..38].copy_from_slice(&stream_id.to_be_bytes());
-        if stream.write_all(&hs).is_err() {
-            continue;
-        }
-        let mut resp = [0u8; 1];
-        if stream.read_exact(&mut resp).is_err() || resp[0] != 0 {
-            continue;
-        }
-        connected.push((stream_id, stream));
-    }
+    let plan: Vec<(u16, SocketAddr)> = (0..wanted)
+        .map(|i| ((i + 1) as u16, addrs[i % addrs.len()]))
+        .collect();
+    let connected: Vec<(u16, TcpStream)> = thread::scope(|scope| {
+        let handles: Vec<_> = plan
+            .into_iter()
+            .map(|(sid, addr)| {
+                scope.spawn(move || connect_dp_stream(addr, auth_token, sid, socket_buf_bytes))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    });
 
     if connected.is_empty() {
         shared.error_code.store(10, Ordering::Release);
@@ -959,7 +1209,9 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
         Mutex::new(SenderQueue {
             pending,
             in_flight: HashMap::new(),
+            hedged: HashSet::new(),
             stream_inflight: HashMap::new(),
+            stream_ewma_bps: HashMap::new(),
             acked,
             acked_count,
             active_streams: connected.len(),
@@ -967,7 +1219,7 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
         Condvar::new(),
     ));
     let encrypt = encrypt_chunks != 0;
-    let try_comp = auto_compress != 0;
+    let comp_mode = auto_compress;
     let mut threads = Vec::with_capacity(connected.len() * 2);
 
     for (stream_id, mut write_stream) in connected {
@@ -1041,14 +1293,23 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
                     continue;
                 }
 
+                let now = Instant::now();
                 let (mu, cv) = &*queue_r;
                 let mut q = mu.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(owner) = q.in_flight.remove(&idx) {
-                    if let Some(cnt) = q.stream_inflight.get_mut(&owner) {
-                        *cnt = cnt.saturating_sub(1);
-                    }
-                }
                 if frame_type == FT_ACK && status == 0 {
+                    if let Some(flights) = q.in_flight.remove(&idx) {
+                        for f in flights {
+                            if let Some(cnt) = q.stream_inflight.get_mut(&f.owner) {
+                                *cnt = cnt.saturating_sub(1);
+                            }
+                            if f.owner == stream_id && f.bytes > 0 {
+                                let dt = now.duration_since(f.started).as_secs_f64().max(0.0005);
+                                let sample = (f.bytes as f64) / dt;
+                                let prev = q.stream_ewma_bps.get(&stream_id).copied().unwrap_or(sample);
+                                q.stream_ewma_bps.insert(stream_id, 0.7 * prev + 0.3 * sample);
+                            }
+                        }
+                    }
                     if !q.acked[idx] {
                         q.acked[idx] = true;
                         q.acked_count += 1;
@@ -1056,34 +1317,56 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
                         let start = (idx as u64) * (chunk_size as u64);
                         let len = file_size.saturating_sub(start).min(chunk_size as u64);
                         shared_r.bytes_done.fetch_add(len, Ordering::Relaxed);
-                        shared_r.chunks_done.store(q.acked_count as u64, Ordering::Release);
+                        shared_r
+                            .chunks_done
+                            .store(q.acked_count as u64, Ordering::Release);
                         if q.acked_count >= total_chunks {
                             shared_r.state.store(STATE_COMPLETED, Ordering::Release);
                         }
                     }
-                } else if !q.acked[idx] && !q.in_flight.contains_key(&idx) {
-                    q.pending.push_front(idx);
-                    shared_r.retries.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    if let Some(flights) = q.in_flight.get_mut(&idx) {
+                        flights.retain(|f| {
+                            if f.owner == stream_id {
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        if flights.is_empty() {
+                            q.in_flight.remove(&idx);
+                        }
+                    }
+                    if let Some(cnt) = q.stream_inflight.get_mut(&stream_id) {
+                        *cnt = cnt.saturating_sub(1);
+                    }
+                    if !q.acked[idx] && !q.in_flight.contains_key(&idx) {
+                        q.pending.push_front(idx);
+                        shared_r.retries.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 cv.notify_all();
             }
 
-            // On stream exit, re-queue any chunks still owned by this stream.
+            // Re-queue chunks owned exclusively by this dying stream.
             let (mu, cv) = &*queue_r;
             let mut q = mu.lock().unwrap_or_else(|e| e.into_inner());
             let mut requeued = Vec::new();
+            let mut empty_keys = Vec::new();
             let sq = &mut *q;
             let acked_ref = &sq.acked;
-            sq.in_flight.retain(|&idx, &mut owner| {
-                if owner == stream_id {
+            for (&idx, flights) in &mut sq.in_flight {
+                flights.retain(|f| f.owner != stream_id);
+                if flights.is_empty() {
+                    empty_keys.push(idx);
                     if !acked_ref[idx] {
                         requeued.push(idx);
                     }
-                    false
-                } else {
-                    true
                 }
-            });
+            }
+            for idx in empty_keys {
+                q.in_flight.remove(&idx);
+            }
             for idx in requeued {
                 q.pending.push_front(idx);
                 shared_r.retries.fetch_add(1, Ordering::Relaxed);
@@ -1111,7 +1394,7 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
                 None
             };
             let mut read_buf = vec![0u8; chunk_size];
-            let mut lz4_buf = if try_comp {
+            let mut comp_buf = if comp_mode != COMP_NONE {
                 vec![0u8; chunk_size]
             } else {
                 Vec::new()
@@ -1141,9 +1424,22 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
                                 if q.acked[idx] {
                                     continue;
                                 }
-                                q.in_flight.insert(idx, stream_id);
+                                let offset = (idx as u64) * (chunk_size as u64);
+                                let sz = file_size.saturating_sub(offset).min(chunk_size as u64)
+                                    as usize;
+                                q.in_flight.entry(idx).or_default().push(InFlightMeta {
+                                    owner: stream_id,
+                                    started: Instant::now(),
+                                    bytes: sz,
+                                });
                                 *q.stream_inflight.entry(stream_id).or_insert(0) += 1;
                                 break Some(idx);
+                            }
+                            // Tail hedge when primary queue is drained and this stream is idle.
+                            if my_inflight == 0 {
+                                if let Some(h_idx) = q.pick_tail_hedge(stream_id, total_chunks) {
+                                    break Some(h_idx);
+                                }
                             }
                         }
                         if q.acked_count >= total_chunks {
@@ -1151,7 +1447,7 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
                             break None;
                         }
                         let (g, _) = cv
-                            .wait_timeout(q, Duration::from_millis(50))
+                            .wait_timeout(q, Duration::from_millis(25))
                             .unwrap_or_else(|e| e.into_inner());
                         q = g;
                     }
@@ -1178,17 +1474,37 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
                 let raw_slice = &read_buf[..orig_len];
                 let hash64 = fast_chunk_hash_64(raw_slice);
 
-                let (frame_type, flags, body_slice): (u8, u32, &[u8]) = if try_comp
+                let (frame_type, flags, body_slice): (u8, u32, &[u8]) = if comp_mode != COMP_NONE
                     && orig_len >= 4096
                     && is_likely_compressible(raw_slice)
                 {
-                    let budget = orig_len.saturating_mul(94) / 100;
-                    if let Some(n) = lz4_compress_block_into(raw_slice, &mut lz4_buf[..budget]) {
-                        shared_w.compressed_chunks.fetch_add(1, Ordering::Relaxed);
-                        (FT_COMPRESSED_CHUNK, FLAG_LZ4, &lz4_buf[..n])
+                    if comp_mode == COMP_DEFLATE {
+                        comp_buf.clear();
+                        let ok = {
+                            let mut enc = DeflateEncoder::new(&mut comp_buf, Compression::new(3));
+                            enc.write_all(raw_slice).is_ok() && enc.finish().is_ok()
+                        };
+                        if ok && comp_buf.len() * 100 < orig_len * 92 {
+                            shared_w.compressed_chunks.fetch_add(1, Ordering::Relaxed);
+                            (FT_COMPRESSED_CHUNK, FLAG_DEFLATE, &comp_buf[..])
+                        } else {
+                            shared_w.raw_chunks.fetch_add(1, Ordering::Relaxed);
+                            (FT_CHUNK, FLAG_RAW, raw_slice)
+                        }
                     } else {
-                        shared_w.raw_chunks.fetch_add(1, Ordering::Relaxed);
-                        (FT_CHUNK, FLAG_RAW, raw_slice)
+                        if comp_buf.len() < orig_len {
+                            comp_buf.resize(orig_len, 0);
+                        }
+                        let budget = orig_len.saturating_mul(94) / 100;
+                        if let Some(n) =
+                            lz4_compress_block_into(raw_slice, &mut comp_buf[..budget])
+                        {
+                            shared_w.compressed_chunks.fetch_add(1, Ordering::Relaxed);
+                            (FT_COMPRESSED_CHUNK, FLAG_LZ4, &comp_buf[..n])
+                        } else {
+                            shared_w.raw_chunks.fetch_add(1, Ordering::Relaxed);
+                            (FT_CHUNK, FLAG_RAW, raw_slice)
+                        }
                     }
                 } else {
                     shared_w.raw_chunks.fetch_add(1, Ordering::Relaxed);
@@ -1217,9 +1533,7 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
                             shared_w
                                 .wire_bytes
                                 .fetch_add((FRAME_HDR_LEN + total_wire) as u64, Ordering::Relaxed);
-                            write_stream
-                                .write_all(&fhdr)
-                                .and_then(|_| write_stream.write_all(&enc_buf[..total_wire]))
+                            write_vectored_all(&mut write_stream, &fhdr, &enc_buf[..total_wire])
                         }
                         Err(_) => Err(std::io::Error::new(ErrorKind::Other, "gcm seal")),
                     }
@@ -1232,19 +1546,43 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
                     shared_w
                         .wire_bytes
                         .fetch_add((FRAME_HDR_LEN + pt_len) as u64, Ordering::Relaxed);
-                    write_stream
-                        .write_all(&combined_hdr)
-                        .and_then(|_| write_stream.write_all(body_slice))
+
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    {
+                        if flags == FLAG_RAW {
+                            send_file_range_raw(
+                                &mut write_stream,
+                                &file_w,
+                                &combined_hdr,
+                                offset,
+                                orig_len,
+                            )
+                            .or_else(|_| {
+                                write_vectored_all(&mut write_stream, &combined_hdr, body_slice)
+                            })
+                        } else {
+                            write_vectored_all(&mut write_stream, &combined_hdr, body_slice)
+                        }
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                    {
+                        write_vectored_all(&mut write_stream, &combined_hdr, body_slice)
+                    }
                 };
 
                 if send_res.is_err() {
                     let (mu, cv) = &*queue_w;
                     let mut q = mu.lock().unwrap_or_else(|e| e.into_inner());
-                    q.in_flight.remove(&idx);
+                    if let Some(flights) = q.in_flight.get_mut(&idx) {
+                        flights.retain(|f| f.owner != stream_id);
+                        if flights.is_empty() {
+                            q.in_flight.remove(&idx);
+                        }
+                    }
                     if let Some(cnt) = q.stream_inflight.get_mut(&stream_id) {
                         *cnt = cnt.saturating_sub(1);
                     }
-                    if !q.acked[idx] {
+                    if !q.acked[idx] && !q.in_flight.contains_key(&idx) {
                         q.pending.push_front(idx);
                         shared_w.retries.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1333,15 +1671,14 @@ pub unsafe extern "C" fn vaulty_dp_free(handle: *mut DpHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
-    fn dp_loopback_raw_encrypted_and_compressed() {
-        let tmp = std::env::temp_dir().join(format!("vaulty_dp_test_{}", std::process::id()));
+    fn dp_loopback_raw_encrypted_and_deflate_multihost() {
+        let tmp = std::env::temp_dir().join(format!("vaulty_dp_v2_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
-        let src_bin = tmp.join("bin64.bin");
+        let src_bin = tmp.join("bin32.bin");
         let mut block = vec![0u8; 1024 * 1024];
         let mut x = 0x1234_5678u32;
         for b in &mut block {
@@ -1349,31 +1686,44 @@ mod tests {
             *b = (x >> 24) as u8;
         }
         let mut f = File::create(&src_bin).unwrap();
-        for _ in 0..64 {
+        for _ in 0..32 {
             f.write_all(&block).unwrap();
         }
         drop(f);
-        let src_size = 64 * 1024 * 1024u64;
-        let chunk_size = 4 * 1024 * 1024usize;
-        let total_chunks = 16usize;
-        let key = [0x5Au8; 32];
 
-        for (label, encrypt) in [("raw", 0), ("aes256_gcm", 1)] {
-            let dest = tmp.join(format!("out_{label}.bin"));
-            let c_src = std::ffi::CString::new(src_bin.to_str().unwrap()).unwrap();
+        let src_txt = tmp.join("log16.json");
+        let line = b"{\"vaulty\":\"deflate-test\",\"ok\":true,\"payload\":\"abcdefghijkl123456\"}\n";
+        let mut txt = Vec::with_capacity(16 * 1024 * 1024);
+        while txt.len() + line.len() <= 16 * 1024 * 1024 {
+            txt.extend_from_slice(line);
+        }
+        std::fs::write(&src_txt, &txt).unwrap();
+
+        let key = [0x5Au8; 32];
+        let cases = [
+            ("raw_sendfile", &src_bin, 32 * 1024 * 1024u64, 0, COMP_NONE, "127.0.0.1"),
+            ("aes_gcm", &src_bin, 32 * 1024 * 1024u64, 1, COMP_LZ4, "127.0.0.1,127.0.0.1"),
+            ("deflate_enc", &src_txt, txt.len() as u64, 1, COMP_DEFLATE, "127.0.0.1"),
+        ];
+
+        for (label, src, size, enc, comp, hosts) in cases {
+            let chunk_size = 1024 * 1024usize;
+            let total_chunks = ((size as usize) + chunk_size - 1) / chunk_size;
+            let dest = tmp.join(format!("out_{label}"));
+            let c_src = std::ffi::CString::new(src.to_str().unwrap()).unwrap();
             let c_dest = std::ffi::CString::new(dest.to_str().unwrap()).unwrap();
-            let c_host = std::ffi::CString::new("127.0.0.1").unwrap();
+            let c_host = std::ffi::CString::new(hosts).unwrap();
             let mut port = 0u16;
 
             let t0 = Instant::now();
             let recv_h = unsafe {
                 vaulty_dp_recv_start(
                     c_dest.as_ptr(),
-                    src_size,
+                    size,
                     chunk_size,
                     total_chunks,
                     key.as_ptr(),
-                    encrypt,
+                    enc,
                     std::ptr::null(),
                     0,
                     8,
@@ -1387,53 +1737,59 @@ mod tests {
                     c_src.as_ptr(),
                     c_host.as_ptr(),
                     port,
-                    src_size,
+                    size,
                     chunk_size,
                     total_chunks,
                     key.as_ptr(),
-                    encrypt,
-                    1,
+                    enc,
+                    comp,
                     std::ptr::null(),
                     0,
                     4,
-                    2,
+                    4,
                     4 * 1024 * 1024,
                 )
             };
             assert!(!send_h.is_null());
 
-            let mut s_stats = DpStats::default();
-            let mut r_stats = DpStats::default();
+            let mut ss = DpStats::default();
+            let mut rs = DpStats::default();
             loop {
                 unsafe {
-                    vaulty_dp_status(send_h, &mut s_stats);
-                    vaulty_dp_status(recv_h, &mut r_stats);
+                    vaulty_dp_status(send_h, &mut ss);
+                    vaulty_dp_status(recv_h, &mut rs);
                 }
-                if s_stats.state >= STATE_COMPLETED && r_stats.state >= STATE_COMPLETED {
+                if ss.state >= STATE_FAILED || rs.state >= STATE_FAILED {
+                    panic!("{label} failed ss={}({}) rs={}({})", ss.state, ss.error_code, rs.state, rs.error_code);
+                }
+                if ss.state >= STATE_COMPLETED && rs.state >= STATE_COMPLETED {
                     break;
                 }
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(Duration::from_millis(2));
             }
             let elapsed = t0.elapsed().as_secs_f64();
-            assert_eq!(s_stats.state, STATE_COMPLETED);
-            assert_eq!(r_stats.state, STATE_COMPLETED);
-            assert_eq!(s_stats.retries, 0);
+            assert_eq!(ss.retries, 0);
+            if label == "deflate_enc" {
+                assert!(ss.compressed_chunks > 0);
+                assert!(ss.wire_bytes < size / 10);
+            }
             unsafe {
                 vaulty_dp_free(send_h);
                 vaulty_dp_free(recv_h);
             }
-            let src_hash = Sha256::digest(std::fs::read(&src_bin).unwrap());
+            let src_hash = Sha256::digest(std::fs::read(src).unwrap());
             let dst_hash = Sha256::digest(std::fs::read(&dest).unwrap());
-            assert_eq!(src_hash, dst_hash);
+            assert_eq!(src_hash, dst_hash, "hash mismatch on {label}");
             eprintln!(
-                "RUST_DP 64MB [{label}]: {:.1} ms -> {:.0} MB/s (wire={} B, caps=0x{:x})",
+                "RUST_DP_V2 [{label}]: {:.1} ms -> {:.0} MB/s (wire={} B, comp={}, raw={}, caps=0x{:x})",
                 elapsed * 1000.0,
-                64.0 / elapsed,
-                s_stats.wire_bytes,
+                (size as f64 / 1048576.0) / elapsed,
+                ss.wire_bytes,
+                ss.compressed_chunks,
+                ss.raw_chunks,
                 vaulty_dp_capabilities(),
             );
         }
-
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -6,6 +6,7 @@ import 'package:cryptography/cryptography.dart' show SimpleKeyPair;
 import '../data/chunk_disk_io.dart';
 import '../data/direct_share_ffi.dart';
 import '../data/transfer_crypto.dart';
+import '../data/usb_transport.dart';
 import '../domain/safe_filename.dart';
 import '../domain/transfer_framing.dart';
 import '../domain/transfer_models.dart';
@@ -189,9 +190,10 @@ class MultiPathEngine {
     var declined = false;
     var peerCancelled = false;
     var peerSupportsLz4 = false;
-    var peerSupportsDp = false;
+    var peerDpVersion = 0;
     final dpReadyCompleter = Completer<int?>();
     var dpSendHandle = 0;
+    var dpAdbPort = 0;
     var dpCompleted = false;
     var dpCompletedChunks = 0;
     var dpRetries = 0;
@@ -446,8 +448,10 @@ class MultiPathEngine {
                     const <String>{};
                 peerSupportsLz4 =
                     remoteCodecs.contains('lz4') && DirectShareFfi.instance.hasLz4;
-                peerSupportsDp =
-                    remoteMap['dp'] == 1 && DirectShareFfi.instance.hasDataPlane;
+                final remoteDp = remoteMap['dp'];
+                peerDpVersion = (remoteDp is int && DirectShareFfi.instance.hasDataPlane)
+                    ? remoteDp
+                    : 0;
                 final pubBytes = base64Decode(remoteMap['pub'] as String);
                 sessionCrypto = await TransferCrypto.derive(
                   localPair: localKeyPair,
@@ -590,7 +594,9 @@ class MultiPathEngine {
             'pub': base64Encode(pubBytes),
             'name': senderName ?? 'Vaulty Sender',
             'turbo': !encryptChunks,
-            'dp': DirectShareFfi.instance.hasDataPlane ? 1 : 0,
+            'dp': DirectShareFfi.instance.hasDataPlane
+                ? (DirectShareFfi.instance.hasDpV2 ? 2 : 1)
+                : 0,
             'codecs': [
               'raw',
               'zlib',
@@ -642,7 +648,7 @@ class MultiPathEngine {
 
       // Fast path: zero-copy multi-threaded Rust TCP/file data plane (when both peers support it).
       final canUseDp =
-          peerSupportsDp &&
+          peerDpVersion >= 1 &&
           useStreamHash &&
           manifest.totalChunks > 0 &&
           sessionCrypto != null &&
@@ -653,16 +659,40 @@ class MultiPathEngine {
           onTimeout: () => null,
         );
         if (dpPort != null && dpPort > 0 && !_cancelled && !peerCancelled) {
-          final targetHost = links.first.remoteHost ?? '127.0.0.1';
-          final streamCount = links.length == 1 ? 4 : links.length.clamp(2, 8);
+          final uniqueHosts = links
+              .map((l) => l.remoteHost)
+              .whereType<String>()
+              .where((h) => h.isNotEmpty)
+              .toSet()
+              .toList();
+          if (uniqueHosts.isEmpty) {
+            uniqueHosts.add('127.0.0.1');
+          }
+          // Forward ephemeral dpPort over USB `adb reverse` on desktop so USB cables use Rust DP too!
+          if (uniqueHosts.contains(UsbTransportHelper.adbTunnelHost) &&
+              !Platform.isAndroid &&
+              !Platform.isIOS) {
+            final ok = await UsbTransportHelper.ensureAdbReversePort(dpPort);
+            if (ok) dpAdbPort = dpPort;
+          }
+          final hostCsv = uniqueHosts.join(',');
+          // Measured optimum: 4 streams on single host (514 MB/s vs 321 MB/s at 8);
+          // up to 6 streams when striping across multiple physical mediums (e.g. Wi-Fi + USB).
+          final streamCount = uniqueHosts.length > 1
+              ? (uniqueHosts.length * 3).clamp(4, 6)
+              : 4;
           final perStreamInflight =
-              (maxInFlightBytes ~/ (streamCount * manifest.chunkSize)).clamp(2, 16);
-          final shouldTryCompress =
-              autoCompress &&
-              ChunkDiskIO.isCompressible(
-                manifest.fileName,
-                estThroughputMbps: estimatedMaxMbps ?? 25.0,
-              );
+              (maxInFlightBytes ~/ (streamCount * manifest.chunkSize)).clamp(2, 6);
+          final selectedMode = autoCompress
+              ? DirectShareFfi.instance.selectCompressionMode(
+                  fileName: manifest.fileName,
+                  logicalCores: Platform.numberOfProcessors,
+                  estThroughputMbps: estimatedMaxMbps ?? 25.0,
+                )
+              : 0;
+          // Only select Deflate (mode 2) when peer supports dp v2; otherwise downgrade to LZ4 (mode 1).
+          final compressMode =
+              selectedMode == 2 && peerDpVersion < 2 ? 1 : selectedMode;
           Uint8List? initBm;
           if (ackedSet.isNotEmpty) {
             final bm = ChunkBitmask(manifest.totalChunks);
@@ -673,14 +703,14 @@ class MultiPathEngine {
           }
           dpSendHandle = DirectShareFfi.instance.tryStartDpSender(
             srcPath: file.path,
-            host: targetHost,
+            host: hostCsv,
             port: dpPort,
             fileSize: manifest.sizeBytes,
             chunkSize: manifest.chunkSize,
             totalChunks: manifest.totalChunks,
             sessionKey: sessionCrypto!.sessionKeyBytes,
             encryptChunks: encryptChunks,
-            autoCompress: shouldTryCompress,
+            compressMode: compressMode,
             initialBitmask: initBm,
             streamCount: streamCount,
             perStreamInflight: perStreamInflight,
@@ -842,6 +872,10 @@ class MultiPathEngine {
         } catch (_) {}
       }
       rafByLink.clear();
+      if (dpAdbPort != 0) {
+        await UsbTransportHelper.removeAdbReversePort(dpAdbPort);
+        dpAdbPort = 0;
+      }
     }
   }
 
@@ -990,8 +1024,9 @@ class MultiPathEngine {
                 jsonDecode(utf8.decode(frame.payload)) as Map<String, dynamic>;
             final remotePub = base64Decode(helloMap['pub'] as String);
             turboMode = helloMap['turbo'] == true;
+            final remoteDp = helloMap['dp'];
             peerSupportsDp =
-                helloMap['dp'] == 1 && DirectShareFfi.instance.hasDataPlane;
+                remoteDp is int && remoteDp >= 1 && DirectShareFfi.instance.hasDataPlane;
             final kp = await TransferCrypto.generateKeyPair();
             sessionCrypto = await TransferCrypto.derive(
               localPair: kp,
@@ -1007,7 +1042,9 @@ class MultiPathEngine {
                   jsonEncode({
                     'v': TransferFrame.version,
                     'pub': base64Encode(localPub),
-                    'dp': DirectShareFfi.instance.hasDataPlane ? 1 : 0,
+                    'dp': DirectShareFfi.instance.hasDataPlane
+                        ? (DirectShareFfi.instance.hasDpV2 ? 2 : 1)
+                        : 0,
                     'codecs': [
                       'raw',
                       'zlib',

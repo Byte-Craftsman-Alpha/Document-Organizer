@@ -604,6 +604,7 @@ class DirectShareFfi {
   int dpCapabilities() => _dpCaps?.call() ?? 0;
   bool get hasHwAes => (dpCapabilities() & 2) != 0;
   bool get hasHwSha256 => (dpCapabilities() & 4) != 0;
+  bool get hasDpV2 => (dpCapabilities() & 8) != 0;
   bool get isFullyAccelerated => isNativeLoaded && isChunkerLoaded;
 
   static List<String> _candidates(String baseName) {
@@ -1011,7 +1012,9 @@ class DirectShareFfi {
     }
   }
 
-  /// Starts the zero-copy multi-threaded Rust data-plane sender.
+  /// Starts the zero-copy multi-threaded Rust data-plane sender striping across
+  /// comma-separated [host] endpoints (e.g. `"192.168.31.214,127.0.0.1"`).
+  /// [compressMode]: `0 = None`, `1 = LZ4`, `2 = Deflate (slow links < 25 MB/s)`.
   /// Returns handle address (`0` on failure).
   int tryStartDpSender({
     required String srcPath,
@@ -1022,10 +1025,10 @@ class DirectShareFfi {
     required int totalChunks,
     required Uint8List sessionKey,
     required bool encryptChunks,
-    required bool autoCompress,
+    required int compressMode,
     Uint8List? initialBitmask,
     int streamCount = 4,
-    int perStreamInflight = 2,
+    int perStreamInflight = 4,
     int? socketBufBytes,
   }) {
     final fn = _dpSendStart;
@@ -1054,7 +1057,7 @@ class DirectShareFfi {
         totalChunks,
         _keyBuf,
         encryptChunks ? 1 : 0,
-        autoCompress ? 1 : 0,
+        compressMode,
         bmPtr,
         bm?.length ?? 0,
         streamCount,

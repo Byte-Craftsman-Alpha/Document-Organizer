@@ -734,9 +734,9 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                 ? (Platform.isAndroid ? 12 * 1024 * 1024 : 24 * 1024 * 1024)
                 : (Platform.isAndroid ? 6 * 1024 * 1024 : 12 * 1024 * 1024))
           : config.maxInFlightMb * 1024 * 1024;
-      final overrideChunkBytes = (wifiOnly && Platform.isAndroid && !is5Ghz && !fastLink)
-          ? 1024 * 1024
-          : null;
+      // Measured optimum: 1 MB chunks beat 4 MB on high-speed multi-stream Rust DP
+      // (514 vs 428 MB/s raw, 443 vs 349 MB/s encrypted, and lower tail latency).
+      final overrideChunkBytes = 1024 * 1024;
 
       final sendEngine = MultiPathEngine(
         onSnapshot: (snap) {

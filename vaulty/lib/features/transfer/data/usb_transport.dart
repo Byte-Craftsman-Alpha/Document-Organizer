@@ -6,6 +6,34 @@ class UsbTransportHelper {
   static const adbTunnelHost = '127.0.0.1';
   static const adbTunnelPort = 45789;
 
+  /// Forwards an ephemeral Rust data-plane port over USB `adb reverse` (desktop only).
+  /// Returns true if `adb reverse tcp:<port> tcp:<port>` succeeded.
+  static Future<bool> ensureAdbReversePort(int port) async {
+    if (port <= 0 || Platform.isAndroid || Platform.isIOS) return false;
+    try {
+      final res = await Process.run(
+        'adb',
+        ['reverse', 'tcp:$port', 'tcp:$port'],
+      ).timeout(const Duration(milliseconds: 1500));
+      return res.exitCode == 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Removes a temporary `adb reverse` mapping after a transfer finishes.
+  static Future<void> removeAdbReversePort(int port) async {
+    if (port <= 0 || port == adbTunnelPort || Platform.isAndroid || Platform.isIOS) {
+      return;
+    }
+    try {
+      await Process.run(
+        'adb',
+        ['reverse', '--remove', 'tcp:$port'],
+      ).timeout(const Duration(milliseconds: 1200));
+    } catch (_) {}
+  }
+
   /// Returns IPv4 addresses belonging to USB tethering / RNDIS / CDC Ethernet interfaces.
   static Future<List<String>> detectUsbAddresses() async {
     final result = <String>[];
