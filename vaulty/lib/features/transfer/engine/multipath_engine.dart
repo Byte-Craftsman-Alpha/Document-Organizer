@@ -193,7 +193,7 @@ class MultiPathEngine {
     var peerDpVersion = 0;
     final dpReadyCompleter = Completer<int?>();
     var dpSendHandle = 0;
-    var dpAdbPort = 0;
+    var dpAdbForwardPort = 0;
     var dpCompleted = false;
     var dpCompletedChunks = 0;
     var dpRetries = 0;
@@ -668,12 +668,13 @@ class MultiPathEngine {
           if (uniqueHosts.isEmpty) {
             uniqueHosts.add('127.0.0.1');
           }
-          // Forward ephemeral dpPort over USB `adb reverse` on desktop so USB cables use Rust DP too!
+          // Forward ephemeral dpPort over USB (`adb forward` for desktop -> phone)
+          // so GUI USB transfers use the native Rust data plane too!
           if (uniqueHosts.contains(UsbTransportHelper.adbTunnelHost) &&
               !Platform.isAndroid &&
               !Platform.isIOS) {
-            final ok = await UsbTransportHelper.ensureAdbReversePort(dpPort);
-            if (ok) dpAdbPort = dpPort;
+            final ok = await UsbTransportHelper.ensureAdbForwardPort(dpPort);
+            if (ok) dpAdbForwardPort = dpPort;
           }
           final hostCsv = uniqueHosts.join(',');
           // Measured optimum: 4 streams on single host (514 MB/s vs 321 MB/s at 8);
@@ -872,9 +873,9 @@ class MultiPathEngine {
         } catch (_) {}
       }
       rafByLink.clear();
-      if (dpAdbPort != 0) {
-        await UsbTransportHelper.removeAdbReversePort(dpAdbPort);
-        dpAdbPort = 0;
+      if (dpAdbForwardPort != 0) {
+        await UsbTransportHelper.removeAdbForwardPort(dpAdbForwardPort);
+        dpAdbForwardPort = 0;
       }
     }
   }
@@ -911,6 +912,7 @@ class MultiPathEngine {
     var dpRecvHandle = 0;
     Timer? dpPollTimer;
     var receivedBytes = 0;
+    var lastWireBytes = 0;
     var lastRecvMs = DateTime.now().millisecondsSinceEpoch;
     var lastRecvEmitMs = 0;
     var checkpointPending = false;
@@ -1178,8 +1180,9 @@ class MultiPathEngine {
                       if (dpRecvHandle == 0 || doneCompleter.isCompleted) return;
                       final st = DirectShareFfi.instance.pollDpStats(dpRecvHandle);
                       if (st == null) return;
-                      if (st.bytesDone > receivedBytes) {
+                      if (st.bytesDone > receivedBytes || st.wireBytes > lastWireBytes) {
                         receivedBytes = st.bytesDone;
+                        lastWireBytes = st.wireBytes;
                         lastRecvMs = DateTime.now().millisecondsSinceEpoch;
                       }
                       if (st.state == DpStats.stateCompleted) {

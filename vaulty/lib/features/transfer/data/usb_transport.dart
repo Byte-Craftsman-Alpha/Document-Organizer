@@ -34,6 +34,34 @@ class UsbTransportHelper {
     } catch (_) {}
   }
 
+  /// Forwards an ephemeral Rust data-plane port from desktop -> Android phone
+  /// via `adb forward tcp:<port> tcp:<port>` (used when desktop sends to phone).
+  static Future<bool> ensureAdbForwardPort(int port) async {
+    if (port <= 0 || Platform.isAndroid || Platform.isIOS) return false;
+    try {
+      final res = await Process.run(
+        'adb',
+        ['forward', 'tcp:$port', 'tcp:$port'],
+      ).timeout(const Duration(milliseconds: 1500));
+      return res.exitCode == 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Removes a temporary `adb forward` mapping after a transfer finishes.
+  static Future<void> removeAdbForwardPort(int port) async {
+    if (port <= 0 || port == adbTunnelPort || Platform.isAndroid || Platform.isIOS) {
+      return;
+    }
+    try {
+      await Process.run(
+        'adb',
+        ['forward', '--remove', 'tcp:$port'],
+      ).timeout(const Duration(milliseconds: 1200));
+    } catch (_) {}
+  }
+
   /// Returns IPv4 addresses belonging to USB tethering / RNDIS / CDC Ethernet interfaces.
   static Future<List<String>> detectUsbAddresses() async {
     final result = <String>[];

@@ -580,8 +580,7 @@ struct SenderQueue {
 
 impl SenderQueue {
     fn pick_tail_hedge(&mut self, stream_id: u16, total_chunks: usize) -> Option<usize> {
-        // Only hedge when primary queue is drained and > 1 stream is alive.
-        if !self.pending.is_empty() || self.active_streams < 2 || self.acked_count >= total_chunks {
+        if self.active_streams < 2 || self.acked_count >= total_chunks {
             return None;
         }
         let my_bps = self
@@ -591,6 +590,7 @@ impl SenderQueue {
             .unwrap_or(20.0 * 1024.0 * 1024.0)
             .max(512.0 * 1024.0);
         let now = Instant::now();
+        let queue_empty = self.pending.is_empty();
         let mut best: Option<(usize, f64)> = None;
         for (&idx, flights) in &self.in_flight {
             if self.acked[idx] || self.hedged.contains(&idx) {
@@ -603,19 +603,24 @@ impl SenderQueue {
                 continue;
             };
             let elapsed = now.duration_since(first.started).as_secs_f64();
-            if elapsed < 0.030 {
-                continue;
-            }
             let owner_bps = self
                 .stream_ewma_bps
                 .get(&first.owner)
                 .copied()
                 .unwrap_or(10.0 * 1024.0 * 1024.0)
-                .max(256.0 * 1024.0);
+                .max(128.0 * 1024.0);
+            // When queue still has chunks, only rescue clearly stalled/slow-link chunks.
+            if !queue_empty && (elapsed < 1.5 || owner_bps >= 2.0 * 1024.0 * 1024.0) {
+                continue;
+            }
+            if queue_empty && elapsed < 0.030 {
+                continue;
+            }
             let owner_rem = ((first.bytes as f64) / owner_bps - elapsed).max(0.0);
             let my_eta = (first.bytes as f64) / my_bps;
-            if my_eta * 1.35 < owner_rem && best.map(|(_, s)| owner_rem > s).unwrap_or(true) {
-                best = Some((idx, owner_rem));
+            let worth_it = owner_rem > my_eta * 1.35 || (elapsed > 1.5 && my_bps > owner_bps * 3.0);
+            if worth_it && best.map(|(_, s)| elapsed > s).unwrap_or(true) {
+                best = Some((idx, elapsed));
             }
         }
         if let Some((idx, _)) = best {
@@ -769,7 +774,7 @@ pub unsafe extern "C" fn vaulty_dp_recv_start(
                     let _ = stream.set_nonblocking(false);
                     tune_tcp_stream(&stream, socket_buf_bytes);
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(45)));
 
                     let shared_w = Arc::clone(&shared_acc);
                     let file_w = Arc::clone(&file);
@@ -1059,7 +1064,7 @@ fn connect_dp_stream(
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(750)).ok()?;
     tune_tcp_stream(&stream, socket_buf_bytes);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(45)));
 
     let mut hs = [0u8; 38];
     hs[0..4].copy_from_slice(DP_MAGIC);
@@ -1419,7 +1424,14 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
                             break None;
                         }
                         let my_inflight = *q.stream_inflight.get(&stream_id).unwrap_or(&0);
-                        if !shared_w.paused.load(Ordering::Acquire) && my_inflight < inflight_cap {
+                        // Dynamically throttle slow links (< 2 MB/s -> 1 chunk, < 10 MB/s -> 2 chunks)
+                        // so weak Wi-Fi streams never hoard tail chunks during Wi-Fi + USB combo!
+                        let stream_cap = match q.stream_ewma_bps.get(&stream_id).copied() {
+                            Some(bps) if bps < 2.0 * 1024.0 * 1024.0 => 1,
+                            Some(bps) if bps < 10.0 * 1024.0 * 1024.0 => 2.min(inflight_cap),
+                            _ => inflight_cap,
+                        };
+                        if !shared_w.paused.load(Ordering::Acquire) && my_inflight < stream_cap {
                             if let Some(idx) = q.pending.pop_front() {
                                 if q.acked[idx] {
                                     continue;
@@ -1435,8 +1447,8 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
                                 *q.stream_inflight.entry(stream_id).or_insert(0) += 1;
                                 break Some(idx);
                             }
-                            // Tail hedge when primary queue is drained and this stream is idle.
-                            if my_inflight == 0 {
+                            // Allow fast streams to rescue slow-link tail chunks even with 1 in flight.
+                            if my_inflight <= 1 {
                                 if let Some(h_idx) = q.pick_tail_hedge(stream_id, total_chunks) {
                                     break Some(h_idx);
                                 }

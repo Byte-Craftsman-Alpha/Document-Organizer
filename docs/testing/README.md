@@ -1,0 +1,15 @@
+# Testing Report Convention
+
+Every test and benchmark pass for Vaulty MUST be saved as a permanent Markdown report inside `docs/` with:
+
+1. **Device & Environment Specs** (OS, CPU, RAM, storage, Wi-Fi PHY/RSSI, USB link speed, commit SHA, APK/AppImage/EXE checksums).
+2. **Exact Reproducible Flow & Commands** (architecture diagram, handshake sequence, exact commands executed, and cleanup steps).
+3. **Measured Raw Benchmark Tables** (exact timings, MB/s, wire bytes, retry/hedge counts — including **failures**, cold spikes, and anomalies reported verbatim).
+4. **Proof Screenshots** stored in `docs/screenshots/<report_name>/` and linked via relative Markdown paths so they render directly on GitHub.
+5. **CI Verification & Artifact Checksums** (GitHub Actions run URLs, job outcomes, and SHA-256 hashes).
+6. **Follow-Up Fixes & Remaining Bottlenecks** (distinguishing measured ceilings from open software work).
+
+## Reports Index
+- [Rust Data Plane v2 — Optimization & Live Benchmark Report (2027-01-02)](../RUST_DP_V2_BENCHMARK_REPORT.md)
+- [Multi-Size Verified Report](../MULTISIZE_VERIFIED_REPORT.md)
+- [Multi-Device Test & Benchmark Report](../MULTIDEVICE_TEST_AND_BENCHMARK_REPORT.md)
