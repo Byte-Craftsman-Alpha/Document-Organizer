@@ -769,26 +769,27 @@ class MainActivity : FlutterFragmentActivity() {
                 val ch = p2pChannel
                 if (mgr != null && ch != null) {
                     mgr.requestGroupInfo(ch) { group ->
-                    if (group != null && !group.networkName.isNullOrBlank()) {
-                        val hostIp = findInterfaceIpv4(group.`interface`) ?: "192.168.49.1"
-                        runOnUiThread {
-                            result.success(
-                                mapOf(
-                                    "ok" to true,
-                                    "mode" to "p2p",
-                                    "band" to (if (wm.is5GHzBandSupported) "5 GHz" else "Auto"),
-                                    "ssid" to group.networkName,
-                                    "password" to (group.passphrase ?: ""),
-                                    "host" to hostIp,
+                        if (group != null && !group.networkName.isNullOrBlank()) {
+                            val hostIp = findInterfaceIpv4(group.`interface`) ?: "192.168.49.1"
+                            runOnUiThread {
+                                result.success(
+                                    mapOf(
+                                        "ok" to true,
+                                        "mode" to "p2p",
+                                        "band" to (if (wm.is5GHzBandSupported) "5 GHz" else "Auto"),
+                                        "ssid" to group.networkName,
+                                        "password" to (group.passphrase ?: ""),
+                                        "host" to hostIp,
+                                    )
                                 )
-                            )
+                            }
+                        } else {
+                            p2pGroupActive = false
+                            startLocalOnlyHotspotFallback(wm, result)
                         }
-                    } else {
-                        p2pGroupActive = false
-                        startLocalOnlyHotspotFallback(wm, result)
                     }
+                    return
                 }
-                return
             } catch (_: Exception) {
                 p2pGroupActive = false
             }
