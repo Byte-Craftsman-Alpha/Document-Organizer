@@ -919,7 +919,7 @@ class MultiPathEngine {
         }
         if (manifest.totalChunks > 0) {
           finalAckOk = await completeAckCompleter.future.timeout(
-            const Duration(seconds: 10),
+            Duration(seconds: deltaActiveOnSender ? 90 : 15),
             onTimeout: () => true, // backward compatible with older receivers
           );
         }
