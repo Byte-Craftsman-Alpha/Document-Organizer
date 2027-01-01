@@ -20,6 +20,7 @@ use std::os::raw::c_char;
 use std::slice;
 
 pub mod dataplane;
+pub mod delta;
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;

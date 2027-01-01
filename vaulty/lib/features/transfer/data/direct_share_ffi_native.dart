@@ -365,6 +365,99 @@ typedef _VaultyDpCopyBmDart = int Function(
 typedef _VaultyDpFreeNative = ffi.Void Function(ffi.Pointer<ffi.Void> handle);
 typedef _VaultyDpFreeDart = void Function(ffi.Pointer<ffi.Void> handle);
 
+/// C-ABI snapshot struct matching Rust `delta::DeltaStats`.
+final class DeltaStatsStruct extends ffi.Struct {
+  @ffi.Uint64()
+  external int totalChunks;
+  @ffi.Uint64()
+  external int reusedChunks;
+  @ffi.Uint64()
+  external int literalChunks;
+  @ffi.Uint64()
+  external int srcBytes;
+  @ffi.Uint64()
+  external int reusedBytes;
+  @ffi.Uint64()
+  external int patchBytes;
+}
+
+/// Dart summary of a FastCDC delta plan.
+class DeltaStats {
+  const DeltaStats({
+    required this.totalChunks,
+    required this.reusedChunks,
+    required this.literalChunks,
+    required this.srcBytes,
+    required this.reusedBytes,
+    required this.patchBytes,
+  });
+
+  final int totalChunks;
+  final int reusedChunks;
+  final int literalChunks;
+  final int srcBytes;
+  final int reusedBytes;
+  final int patchBytes;
+
+  double get reusedFraction => srcBytes == 0 ? 0.0 : reusedBytes / srcBytes;
+  double get compressionRatio => patchBytes == 0 ? 0.0 : srcBytes / patchBytes;
+}
+
+typedef _VaultyBlake3BufNative = ffi.Int32 Function(
+  ffi.Pointer<ffi.Uint8> dataPtr,
+  ffi.Size dataLen,
+  ffi.Pointer<ffi.Uint8> outDigestPtr,
+);
+typedef _VaultyBlake3BufDart = int Function(
+  ffi.Pointer<ffi.Uint8> dataPtr,
+  int dataLen,
+  ffi.Pointer<ffi.Uint8> outDigestPtr,
+);
+
+typedef _VaultyBlake3FileNative = ffi.Int32 Function(
+  ffi.Pointer<Utf8> pathPtr,
+  ffi.Pointer<ffi.Uint8> outDigestPtr,
+);
+typedef _VaultyBlake3FileDart = int Function(
+  ffi.Pointer<Utf8> pathPtr,
+  ffi.Pointer<ffi.Uint8> outDigestPtr,
+);
+
+typedef _VaultyFastcdcSigNative = ffi.Int64 Function(
+  ffi.Pointer<Utf8> pathPtr,
+  ffi.Uint32 avgSize,
+  ffi.Pointer<Utf8> outSigPathPtr,
+);
+typedef _VaultyFastcdcSigDart = int Function(
+  ffi.Pointer<Utf8> pathPtr,
+  int avgSize,
+  ffi.Pointer<Utf8> outSigPathPtr,
+);
+
+typedef _VaultyFastcdcPlanNative = ffi.Int32 Function(
+  ffi.Pointer<Utf8> srcPathPtr,
+  ffi.Pointer<Utf8> baseSigPathPtr,
+  ffi.Pointer<Utf8> outDeltaPathPtr,
+  ffi.Pointer<DeltaStatsStruct> outStatsPtr,
+);
+typedef _VaultyFastcdcPlanDart = int Function(
+  ffi.Pointer<Utf8> srcPathPtr,
+  ffi.Pointer<Utf8> baseSigPathPtr,
+  ffi.Pointer<Utf8> outDeltaPathPtr,
+  ffi.Pointer<DeltaStatsStruct> outStatsPtr,
+);
+
+typedef _VaultyFastcdcApplyNative = ffi.Int32 Function(
+  ffi.Pointer<Utf8> basePathPtr,
+  ffi.Pointer<Utf8> deltaPathPtr,
+  ffi.Pointer<Utf8> outDestPathPtr,
+);
+typedef _VaultyFastcdcApplyDart = int Function(
+  ffi.Pointer<Utf8> basePathPtr,
+  ffi.Pointer<Utf8> deltaPathPtr,
+  ffi.Pointer<Utf8> outDestPathPtr,
+);
+
 /// Pure-Dart `dart:ffi` bridge (CLI AOT & Flutter safe — zero Flutter imports)
 /// to Vaulty's compiled Rust background libraries:
 /// - `direct_share_core` (protocol, adaptive chunking, entropy probe, pure-Rust LZ4 codec, fused hash+compress/decompress)
@@ -502,6 +595,36 @@ class DirectShareFfi {
           ? _chunkerLib!.lookupFunction<_VaultyDpFreeNative, _VaultyDpFreeDart>(
               'vaulty_dp_free',
             )
+          : null,
+      _xxh3_64 = _chunkerLib?.providesSymbol('vaulty_xxh3_64') == true
+          ? _chunkerLib!.lookupFunction<_VaultyBufHashNative, _VaultyBufHashDart>(
+              'vaulty_xxh3_64',
+            )
+          : null,
+      _blake3Buf = _chunkerLib?.providesSymbol('vaulty_blake3_buf') == true
+          ? _chunkerLib!.lookupFunction<_VaultyBlake3BufNative, _VaultyBlake3BufDart>(
+              'vaulty_blake3_buf',
+            )
+          : null,
+      _blake3File = _chunkerLib?.providesSymbol('vaulty_blake3_file') == true
+          ? _chunkerLib!.lookupFunction<_VaultyBlake3FileNative, _VaultyBlake3FileDart>(
+              'vaulty_blake3_file',
+            )
+          : null,
+      _fastcdcSig = _chunkerLib?.providesSymbol('vaulty_fastcdc_signature') == true
+          ? _chunkerLib!.lookupFunction<_VaultyFastcdcSigNative, _VaultyFastcdcSigDart>(
+              'vaulty_fastcdc_signature',
+            )
+          : null,
+      _fastcdcPlan = _chunkerLib?.providesSymbol('vaulty_fastcdc_plan_delta') == true
+          ? _chunkerLib!.lookupFunction<_VaultyFastcdcPlanNative, _VaultyFastcdcPlanDart>(
+              'vaulty_fastcdc_plan_delta',
+            )
+          : null,
+      _fastcdcApply = _chunkerLib?.providesSymbol('vaulty_fastcdc_apply_delta') == true
+          ? _chunkerLib!.lookupFunction<_VaultyFastcdcApplyNative, _VaultyFastcdcApplyDart>(
+              'vaulty_fastcdc_apply_delta',
+            )
           : null;
 
   final ffi.DynamicLibrary? _coreLib;
@@ -534,6 +657,12 @@ class DirectShareFfi {
   final _VaultyDpCancelDart? _dpCancel;
   final _VaultyDpCopyBmDart? _dpCopyBm;
   final _VaultyDpFreeDart? _dpFree;
+  final _VaultyBufHashDart? _xxh3_64;
+  final _VaultyBlake3BufDart? _blake3Buf;
+  final _VaultyBlake3FileDart? _blake3File;
+  final _VaultyFastcdcSigDart? _fastcdcSig;
+  final _VaultyFastcdcPlanDart? _fastcdcPlan;
+  final _VaultyFastcdcApplyDart? _fastcdcApply;
 
   // Reusable native scratch buffers (Dart isolates are single-threaded, so zero locking).
   ffi.Pointer<ffi.Uint8> _inBuf = ffi.nullptr;
@@ -553,6 +682,7 @@ class DirectShareFfi {
     ffi.sizeOf<ffi.Uint16>(),
   );
   final ffi.Pointer<DpStatsStruct> _statsOut = calloc<DpStatsStruct>();
+  final ffi.Pointer<DeltaStatsStruct> _deltaStatsOut = calloc<DeltaStatsStruct>();
 
   ffi.Pointer<ffi.Uint8> _ensurePrefix(int need) {
     if (_prefixCap < need) {
@@ -605,6 +735,10 @@ class DirectShareFfi {
   bool get hasHwAes => (dpCapabilities() & 2) != 0;
   bool get hasHwSha256 => (dpCapabilities() & 4) != 0;
   bool get hasDpV2 => (dpCapabilities() & 8) != 0;
+  bool get hasDpV3 => (dpCapabilities() & 16) != 0;
+  bool get hasBlake3 => _blake3Buf != null && _blake3File != null;
+  bool get hasFastCdcDelta =>
+      _fastcdcSig != null && _fastcdcPlan != null && _fastcdcApply != null;
   bool get isFullyAccelerated => isNativeLoaded && isChunkerLoaded;
 
   static List<String> _candidates(String baseName) {
@@ -1118,5 +1252,120 @@ class DirectShareFfi {
   void freeDp(int handleAddr) {
     if (handleAddr == 0) return;
     _dpFree?.call(ffi.Pointer<ffi.Void>.fromAddress(handleAddr));
+  }
+
+  /// Computes `XXH3-64` checksum via Rust `xxhash-rust`.
+  int? tryXxh3_64(Uint8List data) {
+    final fn = _xxh3_64;
+    if (fn == null) return null;
+    if (data.isEmpty) return fn(ffi.nullptr, 0);
+    final ptr = _ensureIn(data.length);
+    ptr.asTypedList(data.length).setRange(0, data.length, data);
+    return fn(ptr, data.length);
+  }
+
+  /// Computes 32-byte lowercase hex `BLAKE3` digest over a byte buffer.
+  String? tryBlake3Hex(Uint8List data) {
+    final fn = _blake3Buf;
+    if (fn == null) return null;
+    final inPtr = data.isEmpty ? ffi.nullptr.cast<ffi.Uint8>() : _ensureIn(data.length);
+    if (data.isNotEmpty) {
+      inPtr.asTypedList(data.length).setRange(0, data.length, data);
+    }
+    if (fn(inPtr, data.length, _digestBuf) != 0) return null;
+    final bytes = _digestBuf.asTypedList(32);
+    final sb = StringBuffer();
+    for (var i = 0; i < 32; i++) {
+      sb.write(bytes[i].toRadixString(16).padLeft(2, '0'));
+    }
+    return sb.toString();
+  }
+
+  /// Computes 32-byte lowercase hex `BLAKE3` digest by streaming a file from disk in Rust.
+  String? tryBlake3FileHex(String path) {
+    final fn = _blake3File;
+    if (fn == null) return null;
+    final pathPtr = path.toNativeUtf8();
+    try {
+      if (fn(pathPtr, _digestBuf) != 0) return null;
+      final bytes = _digestBuf.asTypedList(32);
+      final sb = StringBuffer();
+      for (var i = 0; i < 32; i++) {
+        sb.write(bytes[i].toRadixString(16).padLeft(2, '0'));
+      }
+      return sb.toString();
+    } finally {
+      malloc.free(pathPtr);
+    }
+  }
+
+  /// Builds a FastCDC + BLAKE3-128 signature file for [basePath].
+  /// Returns chunk count (`>= 0`), or `null` on failure/unavailable.
+  int? tryFastCdcSignature({
+    required String basePath,
+    required String outSigPath,
+    int avgChunkSize = 256 * 1024,
+  }) {
+    final fn = _fastcdcSig;
+    if (fn == null) return null;
+    final basePtr = basePath.toNativeUtf8();
+    final sigPtr = outSigPath.toNativeUtf8();
+    try {
+      final count = fn(basePtr, avgChunkSize, sigPtr);
+      return count < 0 ? null : count;
+    } finally {
+      malloc.free(basePtr);
+      malloc.free(sigPtr);
+    }
+  }
+
+  /// Plans and writes a FastCDC delta patch (`outDeltaPath`) from [srcPath] against [baseSigPath].
+  DeltaStats? tryFastCdcPlanDelta({
+    required String srcPath,
+    required String baseSigPath,
+    required String outDeltaPath,
+  }) {
+    final fn = _fastcdcPlan;
+    if (fn == null) return null;
+    final srcPtr = srcPath.toNativeUtf8();
+    final sigPtr = baseSigPath.toNativeUtf8();
+    final deltaPtr = outDeltaPath.toNativeUtf8();
+    try {
+      final rc = fn(srcPtr, sigPtr, deltaPtr, _deltaStatsOut);
+      if (rc != 0) return null;
+      final s = _deltaStatsOut.ref;
+      return DeltaStats(
+        totalChunks: s.totalChunks,
+        reusedChunks: s.reusedChunks,
+        literalChunks: s.literalChunks,
+        srcBytes: s.srcBytes,
+        reusedBytes: s.reusedBytes,
+        patchBytes: s.patchBytes,
+      );
+    } finally {
+      malloc.free(srcPtr);
+      malloc.free(sigPtr);
+      malloc.free(deltaPtr);
+    }
+  }
+
+  /// Reconstructs [outDestPath] losslessly from [basePath] + [deltaPath].
+  bool tryFastCdcApplyDelta({
+    required String basePath,
+    required String deltaPath,
+    required String outDestPath,
+  }) {
+    final fn = _fastcdcApply;
+    if (fn == null) return false;
+    final basePtr = basePath.toNativeUtf8();
+    final deltaPtr = deltaPath.toNativeUtf8();
+    final destPtr = outDestPath.toNativeUtf8();
+    try {
+      return fn(basePtr, deltaPtr, destPtr) == 0;
+    } finally {
+      malloc.free(basePtr);
+      malloc.free(deltaPtr);
+      malloc.free(destPtr);
+    }
   }
 }

@@ -21,6 +21,7 @@ use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use sha2::{Digest, Sha256};
+use xxhash_rust::xxh3::xxh3_64;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_void, CStr};
 use std::fs::{File, OpenOptions};
@@ -56,12 +57,15 @@ pub const STATE_FAILED: u64 = 4;
 const FLAG_RAW: u32 = 0;
 const FLAG_LZ4: u32 = 1;
 const FLAG_DEFLATE: u32 = 2;
+const FLAG_CODEC_MASK: u32 = 0xFF;
+const FLAG_HASH_XXH3: u32 = 0x100;
 
-/// `compress_mode`: `0 = None`, `1 = LZ4`, `2 = Deflate (slow links < 25 MB/s)`.
+/// `compress_mode`: low byte `0 = None`, `1 = LZ4`, `2 = Deflate`; bit 8 (`0x100`) = `XXH3-64` hash.
 const COMP_NONE: i32 = 0;
 #[cfg(test)]
 const COMP_LZ4: i32 = 1;
 const COMP_DEFLATE: i32 = 2;
+const OPT_HASH_XXH3: i32 = 0x100;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -279,6 +283,23 @@ fn write_vectored_all(stream: &mut TcpStream, mut hdr: &[u8], mut body: &[u8]) -
     }
     Ok(())
 }
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn async_flush_range(file: &File, offset: u64, len: u64) {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn sync_file_range(fd: i32, offset: i64, nbytes: i64, flags: u32) -> i32;
+    }
+    const SYNC_FILE_RANGE_WRITE: u32 = 2;
+    if len > 0 && offset <= i64::MAX as u64 && len <= i64::MAX as u64 {
+        unsafe {
+            sync_file_range(file.as_raw_fd(), offset as i64, len as i64, SYNC_FILE_RANGE_WRITE);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn async_flush_range(_file: &File, _offset: u64, _len: u64) {}
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn preallocate_file(file: &File, file_size: u64) -> std::io::Result<()> {
@@ -648,9 +669,10 @@ impl SenderQueue {
 /// - bit 1 (2): hardware AES acceleration detected (`AES-NI` / ARMv8 `AES`+`PMULL`)
 /// - bit 2 (4): hardware SHA-256 acceleration detected (`SHA-NI` / ARMv8 `SHA2`)
 /// - bit 3 (8): Deflate slow-link codec + multi-host striping + tail hedging supported (`dp v2`)
+/// - bit 4 (16): `XXH3-64` + `BLAKE3` + `FastCDC` delta sync + `sync_file_range` (`dp v3`)
 #[no_mangle]
 pub extern "C" fn vaulty_dp_capabilities() -> u32 {
-    let mut caps = 1u32 | 8u32;
+    let mut caps = 1u32 | 8u32 | 16u32;
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
         if std::arch::is_x86_feature_detected!("aes")
@@ -921,7 +943,9 @@ pub unsafe extern "C" fn vaulty_dp_recv_start(
                             }
 
                             let body = &wire_buf[CHUNK_HDR_LEN..pt_len];
-                            let data_slice: &[u8] = if flags == FLAG_LZ4 {
+                            let codec = flags & FLAG_CODEC_MASK;
+                            let use_xxh3 = (flags & FLAG_HASH_XXH3) != 0;
+                            let data_slice: &[u8] = if codec == FLAG_LZ4 {
                                 if plain_buf.len() < orig_len {
                                     plain_buf.resize(orig_len, 0);
                                 }
@@ -945,7 +969,7 @@ pub unsafe extern "C" fn vaulty_dp_recv_start(
                                 }
                                 shared_w.compressed_chunks.fetch_add(1, Ordering::Relaxed);
                                 &plain_buf[..orig_len]
-                            } else if flags == FLAG_DEFLATE {
+                            } else if codec == FLAG_DEFLATE {
                                 if plain_buf.len() < orig_len {
                                     plain_buf.resize(orig_len, 0);
                                 }
@@ -981,7 +1005,12 @@ pub unsafe extern "C" fn vaulty_dp_recv_start(
                                 body
                             };
 
-                            if fast_chunk_hash_64(data_slice) != expected_hash {
+                            let actual_hash = if use_xxh3 {
+                                xxh3_64(data_slice)
+                            } else {
+                                fast_chunk_hash_64(data_slice)
+                            };
+                            if actual_hash != expected_hash {
                                 let _ = send_ack_frame(
                                     &mut stream,
                                     cipher.as_ref(),
@@ -999,6 +1028,8 @@ pub unsafe extern "C" fn vaulty_dp_recv_start(
                                 shared_w.state.store(STATE_FAILED, Ordering::Release);
                                 break;
                             }
+                            // Kick off async background writeback every chunk so final sync_data() is tiny.
+                            async_flush_range(&file_w, offset, orig_len as u64);
 
                             if shared_w.bitmask[idx_u]
                                 .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
@@ -1224,7 +1255,8 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
         Condvar::new(),
     ));
     let encrypt = encrypt_chunks != 0;
-    let comp_mode = auto_compress;
+    let comp_mode = auto_compress & 0xFF;
+    let use_xxh3 = (auto_compress & OPT_HASH_XXH3) != 0;
     let mut threads = Vec::with_capacity(connected.len() * 2);
 
     for (stream_id, mut write_stream) in connected {
@@ -1484,9 +1516,14 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
                     break;
                 }
                 let raw_slice = &read_buf[..orig_len];
-                let hash64 = fast_chunk_hash_64(raw_slice);
+                let hash64 = if use_xxh3 {
+                    xxh3_64(raw_slice)
+                } else {
+                    fast_chunk_hash_64(raw_slice)
+                };
+                let hash_flag = if use_xxh3 { FLAG_HASH_XXH3 } else { 0 };
 
-                let (frame_type, flags, body_slice): (u8, u32, &[u8]) = if comp_mode != COMP_NONE
+                let (frame_type, codec_flag, body_slice): (u8, u32, &[u8]) = if comp_mode != COMP_NONE
                     && orig_len >= 4096
                     && is_likely_compressible(raw_slice)
                 {
@@ -1522,6 +1559,7 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
                     shared_w.raw_chunks.fetch_add(1, Ordering::Relaxed);
                     (FT_CHUNK, FLAG_RAW, raw_slice)
                 };
+                let flags = codec_flag | hash_flag;
 
                 counter += 1;
                 let nonce = build_nonce(stream_id, counter, true);
@@ -1561,7 +1599,7 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
 
                     #[cfg(any(target_os = "linux", target_os = "android"))]
                     {
-                        if flags == FLAG_RAW {
+                        if codec_flag == FLAG_RAW {
                             send_file_range_raw(
                                 &mut write_stream,
                                 &file_w,
@@ -1713,9 +1751,9 @@ mod tests {
 
         let key = [0x5Au8; 32];
         let cases = [
-            ("raw_sendfile", &src_bin, 32 * 1024 * 1024u64, 0, COMP_NONE, "127.0.0.1"),
-            ("aes_gcm", &src_bin, 32 * 1024 * 1024u64, 1, COMP_LZ4, "127.0.0.1,127.0.0.1"),
-            ("deflate_enc", &src_txt, txt.len() as u64, 1, COMP_DEFLATE, "127.0.0.1"),
+            ("raw_sendfile", &src_bin, 32 * 1024 * 1024u64, 0, COMP_NONE | OPT_HASH_XXH3, "127.0.0.1"),
+            ("aes_gcm", &src_bin, 32 * 1024 * 1024u64, 1, COMP_LZ4 | OPT_HASH_XXH3, "127.0.0.1,127.0.0.1"),
+            ("deflate_enc", &src_txt, txt.len() as u64, 1, COMP_DEFLATE | OPT_HASH_XXH3, "127.0.0.1"),
         ];
 
         for (label, src, size, enc, comp, hosts) in cases {

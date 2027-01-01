@@ -595,7 +595,9 @@ class MultiPathEngine {
             'name': senderName ?? 'Vaulty Sender',
             'turbo': !encryptChunks,
             'dp': DirectShareFfi.instance.hasDataPlane
-                ? (DirectShareFfi.instance.hasDpV2 ? 2 : 1)
+                ? (DirectShareFfi.instance.hasDpV3
+                    ? 3
+                    : (DirectShareFfi.instance.hasDpV2 ? 2 : 1))
                 : 0,
             'codecs': [
               'raw',
@@ -692,8 +694,11 @@ class MultiPathEngine {
                 )
               : 0;
           // Only select Deflate (mode 2) when peer supports dp v2; otherwise downgrade to LZ4 (mode 1).
-          final compressMode =
+          final codecMode =
               selectedMode == 2 && peerDpVersion < 2 ? 1 : selectedMode;
+          // Enable XXH3-64 (bit 8 = 0x100) when peer supports dp v3 (zero wire bloat, ~5x faster).
+          final compressMode =
+              peerDpVersion >= 3 ? (codecMode | 0x100) : codecMode;
           Uint8List? initBm;
           if (ackedSet.isNotEmpty) {
             final bm = ChunkBitmask(manifest.totalChunks);
@@ -1045,7 +1050,9 @@ class MultiPathEngine {
                     'v': TransferFrame.version,
                     'pub': base64Encode(localPub),
                     'dp': DirectShareFfi.instance.hasDataPlane
-                        ? (DirectShareFfi.instance.hasDpV2 ? 2 : 1)
+                        ? (DirectShareFfi.instance.hasDpV3
+                            ? 3
+                            : (DirectShareFfi.instance.hasDpV2 ? 2 : 1))
                         : 0,
                     'codecs': [
                       'raw',

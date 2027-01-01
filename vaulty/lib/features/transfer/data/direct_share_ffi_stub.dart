@@ -28,6 +28,27 @@ class DpStats {
   final int errorCode;
 }
 
+class DeltaStats {
+  const DeltaStats({
+    required this.totalChunks,
+    required this.reusedChunks,
+    required this.literalChunks,
+    required this.srcBytes,
+    required this.reusedBytes,
+    required this.patchBytes,
+  });
+
+  final int totalChunks;
+  final int reusedChunks;
+  final int literalChunks;
+  final int srcBytes;
+  final int reusedBytes;
+  final int patchBytes;
+
+  double get reusedFraction => srcBytes == 0 ? 0.0 : reusedBytes / srcBytes;
+  double get compressionRatio => patchBytes == 0 ? 0.0 : srcBytes / patchBytes;
+}
+
 /// Web-safe stub for `DirectShareFfi` (where `dart:ffi` is unavailable).
 class DirectShareFfi {
   DirectShareFfi._();
@@ -44,6 +65,9 @@ class DirectShareFfi {
   bool get hasHwAes => false;
   bool get hasHwSha256 => false;
   bool get hasDpV2 => false;
+  bool get hasDpV3 => false;
+  bool get hasBlake3 => false;
+  bool get hasFastCdcDelta => false;
   bool get isFullyAccelerated => false;
 
   int protocolVersion() => 1;
@@ -155,4 +179,23 @@ class DirectShareFfi {
   void cancelDp(int handleAddr) {}
   Uint8List? copyDpBitmask(int handleAddr, int totalChunks) => null;
   void freeDp(int handleAddr) {}
+
+  int? tryXxh3_64(Uint8List data) => null;
+  String? tryBlake3Hex(Uint8List data) => null;
+  String? tryBlake3FileHex(String path) => null;
+  int? tryFastCdcSignature({
+    required String basePath,
+    required String outSigPath,
+    int avgChunkSize = 256 * 1024,
+  }) => null;
+  DeltaStats? tryFastCdcPlanDelta({
+    required String srcPath,
+    required String baseSigPath,
+    required String outDeltaPath,
+  }) => null;
+  bool tryFastCdcApplyDelta({
+    required String basePath,
+    required String deltaPath,
+    required String outDestPath,
+  }) => false;
 }

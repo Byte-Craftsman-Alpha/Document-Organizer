@@ -161,6 +161,87 @@ void main() {
     }
   });
 
+  test('DP v3 XXH3-64, BLAKE3, and FastCDC delta sync round-trip', () {
+    final ffi = DirectShareFfi.instance;
+    if (!ffi.isChunkerLoaded) return;
+
+    expect(ffi.hasDpV3, isTrue);
+    expect(ffi.hasBlake3, isTrue);
+    expect(ffi.hasFastCdcDelta, isTrue);
+    expect(ffi.dpCapabilities() & 16, equals(16));
+
+    final sample = Uint8List.fromList(utf8.encode('vaulty-dp-v3-xxh3-blake3'));
+    final h1 = ffi.tryXxh3_64(sample);
+    final h2 = ffi.tryXxh3_64(sample);
+    expect(h1, isNotNull);
+    expect(h1, equals(h2));
+    expect(h1, isNot(equals(0)));
+
+    final emptyBlake3 = ffi.tryBlake3Hex(Uint8List(0));
+    expect(
+      emptyBlake3,
+      equals('af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262'),
+    );
+
+    final tmp = Directory.systemTemp.createTempSync('vaulty_delta_ffi_');
+    try {
+      final base = File('${tmp.path}/base.bin');
+      final updated = File('${tmp.path}/updated.bin');
+      final sig = File('${tmp.path}/base.sig');
+      final delta = File('${tmp.path}/update.delta');
+      final rebuilt = File('${tmp.path}/rebuilt.bin');
+
+      final baseData = _pseudoRandom(8 * 1024 * 1024);
+      base.writeAsBytesSync(baseData);
+
+      final inserted = Uint8List.fromList(
+        List<int>.generate(256 * 1024, (i) => (i * 29 + 7) & 0xFF),
+      );
+      final updatedData = Uint8List(baseData.length + inserted.length)
+        ..setRange(0, 3 * 1024 * 1024, baseData, 0)
+        ..setRange(3 * 1024 * 1024, 3 * 1024 * 1024 + inserted.length, inserted)
+        ..setRange(
+          3 * 1024 * 1024 + inserted.length,
+          baseData.length + inserted.length,
+          baseData,
+          3 * 1024 * 1024,
+        );
+      updated.writeAsBytesSync(updatedData);
+
+      final chunks = ffi.tryFastCdcSignature(
+        basePath: base.path,
+        outSigPath: sig.path,
+        avgChunkSize: 128 * 1024,
+      );
+      expect(chunks, isNotNull);
+      expect(chunks!, greaterThan(10));
+
+      final stats = ffi.tryFastCdcPlanDelta(
+        srcPath: updated.path,
+        baseSigPath: sig.path,
+        outDeltaPath: delta.path,
+      );
+      expect(stats, isNotNull);
+      expect(stats!.compressionRatio, greaterThan(10.0));
+      expect(stats.reusedFraction, greaterThan(0.85));
+
+      expect(
+        ffi.tryFastCdcApplyDelta(
+          basePath: base.path,
+          deltaPath: delta.path,
+          outDestPath: rebuilt.path,
+        ),
+        isTrue,
+      );
+      expect(
+        ffi.tryBlake3FileHex(rebuilt.path),
+        equals(ffi.tryBlake3FileHex(updated.path)),
+      );
+    } finally {
+      tmp.deleteSync(recursive: true);
+    }
+  });
+
   test('Fused LZ4 + legacy Zlib lossless round-trip & entropy bail-out', () {
     final ffi = DirectShareFfi.instance;
     final text = Uint8List.fromList(
