@@ -10,6 +10,7 @@ Every test and benchmark pass for Vaulty MUST be saved as a permanent Markdown r
 6. **Follow-Up Fixes & Remaining Bottlenecks** (distinguishing measured ceilings from open software work).
 
 ## Reports Index
+- [Rust Data Plane v3 — Comparison & Live Benchmark Report (2027-01-02)](../RUST_DP_V3_COMPARISON_REPORT.md)
 - [Rust Data Plane v2 — Optimization & Live Benchmark Report (2027-01-02)](../RUST_DP_V2_BENCHMARK_REPORT.md)
 - [Multi-Size Verified Report](../MULTISIZE_VERIFIED_REPORT.md)
 - [Multi-Device Test & Benchmark Report](../MULTIDEVICE_TEST_AND_BENCHMARK_REPORT.md)
