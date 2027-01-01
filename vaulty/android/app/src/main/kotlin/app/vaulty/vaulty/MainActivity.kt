@@ -18,6 +18,9 @@ import android.net.NetworkRequest
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
+import android.net.wifi.p2p.WifiP2pConfig
+import android.net.wifi.p2p.WifiP2pGroup
+import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -49,6 +52,9 @@ class MainActivity : FlutterFragmentActivity() {
     private var renewalChannel: MethodChannel? = null
     private var apChannel: MethodChannel? = null
     private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
+    private var p2pManager: WifiP2pManager? = null
+    private var p2pChannel: WifiP2pManager.Channel? = null
+    private var p2pGroupActive = false
     private var apNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var pendingApResult: MethodChannel.Result? = null
     private val wifiPermRequestCode = 45789
@@ -563,16 +569,60 @@ class MainActivity : FlutterFragmentActivity() {
             }
         } catch (_: Exception) {}
 
+        var wifiDirectSupported = false
+        var wifiAwareSupported = false
+        var wifi5GhzSupported = false
+        var totalRamMb = 0L
+        try {
+            wifiDirectSupported = packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)
+            wifiAwareSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE)
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            wifi5GhzSupported = wm.is5GHzBandSupported
+        } catch (_: Exception) {}
+        try {
+            val am = applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+            val mi = android.app.ActivityManager.MemoryInfo()
+            am.getMemoryInfo(mi)
+            totalRamMb = mi.totalMem / (1024L * 1024L)
+        } catch (_: Exception) {}
+
         return mapOf(
             "wifiStandard" to wifiStandard,
             "wifiFreqMhz" to wifiFreqMhz,
             "wifiLinkMbps" to wifiLinkMbps,
             "usbVersion" to usbVersion,
             "usbSpeedMbps" to usbSpeedMbps,
+            "wifiDirectSupported" to wifiDirectSupported,
+            "wifiAwareSupported" to wifiAwareSupported,
+            "wifi5GhzSupported" to wifi5GhzSupported,
+            "totalRamMb" to totalRamMb,
         )
     }
 
+    private fun findInterfaceIpv4(ifName: String?): String? {
+        if (ifName.isNullOrBlank()) return null
+        return try {
+            val ni = java.net.NetworkInterface.getByName(ifName) ?: return null
+            ni.inetAddresses.toList()
+                .firstOrNull { it is java.net.Inet4Address && !it.isLoopbackAddress }
+                ?.hostAddress
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun stopLocalHotspot() {
+        if (p2pGroupActive) {
+            p2pGroupActive = false
+            try {
+                val mgr = p2pManager
+                val ch = p2pChannel
+                if (mgr != null && ch != null) {
+                    mgr.removeGroup(ch, null)
+                }
+            } catch (_: Exception) {}
+        }
         try {
             hotspotReservation?.close()
         } catch (_: Exception) {}
@@ -592,6 +642,113 @@ class MainActivity : FlutterFragmentActivity() {
             Manifest.permission.ACCESS_FINE_LOCATION
         }
 
+    private fun startWifiDirectGroup(
+        prefer5Ghz: Boolean,
+        onReady: (Map<String, Any?>) -> Unit,
+        onFallback: () -> Unit,
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+            !packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)
+        ) {
+            onFallback()
+            return
+        }
+        var settled = false
+        val mainHandler = Handler(Looper.getMainLooper())
+        val timeoutTask = Runnable {
+            if (!settled) {
+                settled = true
+                onFallback()
+            }
+        }
+        mainHandler.postDelayed(timeoutTask, 4500L)
+        try {
+            val mgr = p2pManager
+                ?: (applicationContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager)
+                    ?.also { p2pManager = it }
+            if (mgr == null) {
+                mainHandler.removeCallbacks(timeoutTask)
+                onFallback()
+                return
+            }
+            val ch = p2pChannel ?: mgr.initialize(applicationContext, Looper.getMainLooper(), null)
+                ?.also { p2pChannel = it }
+            if (ch == null) {
+                mainHandler.removeCallbacks(timeoutTask)
+                onFallback()
+                return
+            }
+            val suffix = UUID.randomUUID().toString().replace("-", "").take(4).uppercase()
+            val pass = UUID.randomUUID().toString().replace("-", "").take(12)
+            val cfg = WifiP2pConfig.Builder()
+                .setNetworkName("DIRECT-VL-$suffix")
+                .setPassphrase(pass)
+                .setGroupOperatingBand(
+                    if (prefer5Ghz) {
+                        WifiP2pConfig.GROUP_OWNER_BAND_5GHZ
+                    } else {
+                        WifiP2pConfig.GROUP_OWNER_BAND_AUTO
+                    }
+                )
+                .build()
+            mgr.createGroup(ch, cfg, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    // Wait briefly for kernel to bring up p2p interface & assign 192.168.49.1.
+                    mainHandler.postDelayed({
+                        try {
+                            mgr.requestGroupInfo(ch) { group: WifiP2pGroup? ->
+                                if (settled) return@requestGroupInfo
+                                if (group != null && !group.networkName.isNullOrBlank()) {
+                                    settled = true
+                                    mainHandler.removeCallbacks(timeoutTask)
+                                    p2pGroupActive = true
+                                    val hostIp = findInterfaceIpv4(group.`interface`) ?: "192.168.49.1"
+                                    val bandLabel = if (prefer5Ghz) "5 GHz" else "Auto"
+                                    runOnUiThread {
+                                        onReady(
+                                            mapOf(
+                                                "ok" to true,
+                                                "mode" to "p2p",
+                                                "band" to bandLabel,
+                                                "ssid" to group.networkName,
+                                                "password" to (group.passphrase ?: pass),
+                                                "host" to hostIp,
+                                            )
+                                        )
+                                    }
+                                } else {
+                                    settled = true
+                                    mainHandler.removeCallbacks(timeoutTask)
+                                    onFallback()
+                                }
+                            }
+                        } catch (_: Exception) {
+                            if (!settled) {
+                                settled = true
+                                mainHandler.removeCallbacks(timeoutTask)
+                                onFallback()
+                            }
+                        }
+                    }, 350L)
+                }
+
+                override fun onFailure(reason: Int) {
+                    if (!settled) {
+                        settled = true
+                        mainHandler.removeCallbacks(timeoutTask)
+                        onFallback()
+                    }
+                }
+            })
+        } catch (_: Exception) {
+            if (!settled) {
+                settled = true
+                mainHandler.removeCallbacks(timeoutTask)
+                onFallback()
+            }
+        }
+    }
+
     private fun startLocalHotspot(result: MethodChannel.Result) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             result.success(mapOf("ok" to false, "code" to "UNSUPPORTED", "message" to "Temporary AP requires Android 8.0 or newer."))
@@ -603,8 +760,48 @@ class MainActivity : FlutterFragmentActivity() {
             ActivityCompat.requestPermissions(this, arrayOf(perm), wifiPermRequestCode)
             return
         }
+        // Prefer 5 GHz Wi-Fi Direct P2P group (Android 10+) for up to 5-10x faster phone-to-phone
+        // wireless speed; fall back seamlessly to LocalOnlyHotspot if P2P is busy or unsupported.
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        if (p2pGroupActive && p2pManager != null && p2pChannel != null) {
+            try {
+                val mgr = p2pManager
+                val ch = p2pChannel
+                if (mgr != null && ch != null) {
+                    mgr.requestGroupInfo(ch) { group ->
+                    if (group != null && !group.networkName.isNullOrBlank()) {
+                        val hostIp = findInterfaceIpv4(group.`interface`) ?: "192.168.49.1"
+                        runOnUiThread {
+                            result.success(
+                                mapOf(
+                                    "ok" to true,
+                                    "mode" to "p2p",
+                                    "band" to (if (wm.is5GHzBandSupported) "5 GHz" else "Auto"),
+                                    "ssid" to group.networkName,
+                                    "password" to (group.passphrase ?: ""),
+                                    "host" to hostIp,
+                                )
+                            )
+                        }
+                    } else {
+                        p2pGroupActive = false
+                        startLocalOnlyHotspotFallback(wm, result)
+                    }
+                }
+                return
+            } catch (_: Exception) {
+                p2pGroupActive = false
+            }
+        }
+        startWifiDirectGroup(
+            prefer5Ghz = wm.is5GHzBandSupported,
+            onReady = { info -> result.success(info) },
+            onFallback = { startLocalOnlyHotspotFallback(wm, result) },
+        )
+    }
+
+    private fun startLocalOnlyHotspotFallback(wm: WifiManager, result: MethodChannel.Result) {
         try {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             hotspotReservation?.let { res ->
                 val ssid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     res.softApConfiguration.ssid ?: "Vaulty-Direct"
@@ -618,7 +815,7 @@ class MainActivity : FlutterFragmentActivity() {
                     @Suppress("DEPRECATION")
                     res.wifiConfiguration?.preSharedKey?.trim('"') ?: ""
                 }
-                result.success(mapOf("ok" to true, "ssid" to ssid, "password" to pwd))
+                result.success(mapOf("ok" to true, "mode" to "ap", "band" to "Auto", "ssid" to ssid, "password" to pwd))
                 return
             }
             wm.startLocalOnlyHotspot(
@@ -638,7 +835,15 @@ class MainActivity : FlutterFragmentActivity() {
                             reservation.wifiConfiguration?.preSharedKey?.trim('"') ?: ""
                         }
                         runOnUiThread {
-                            result.success(mapOf("ok" to true, "ssid" to ssid, "password" to pwd))
+                            result.success(
+                                mapOf(
+                                    "ok" to true,
+                                    "mode" to "ap",
+                                    "band" to "Auto",
+                                    "ssid" to ssid,
+                                    "password" to pwd,
+                                )
+                            )
                         }
                     }
 

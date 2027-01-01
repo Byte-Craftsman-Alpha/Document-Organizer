@@ -929,6 +929,10 @@ class MultiPathEngine {
             }
             initBm = bm.toBytes();
           }
+          final dpBufBytes =
+              (!Platform.isAndroid || (estimatedMaxMbps ?? 0) >= 40.0)
+              ? 4 * 1024 * 1024
+              : 2 * 1024 * 1024;
           dpSendHandle = DirectShareFfi.instance.tryStartDpSender(
             srcPath: dpSrcPath,
             host: hostCsv,
@@ -942,6 +946,7 @@ class MultiPathEngine {
             initialBitmask: initBm,
             streamCount: streamCount,
             perStreamInflight: perStreamInflight,
+            socketBufBytes: dpBufBytes,
           );
           if (dpSendHandle != 0) {
             final probe = DirectShareFfi.instance.pollDpStats(dpSendHandle);
@@ -1493,10 +1498,19 @@ class MultiPathEngine {
                 }
               }
 
+              // Adaptive FastCDC gating: skip 128 MB+ eMMC signature scan on Android when
+              // already running over fast USB (>=30 MB/s), keeping delta enabled for Wi-Fi/hotspot!
+              final allUsbLinks = _links.values.isNotEmpty &&
+                  _links.values.every((l) => l.medium == TransferMedium.usb);
+              final skipDeltaForFastAndroidUsb =
+                  Platform.isAndroid &&
+                  allUsbLinks &&
+                  incoming.sizeBytes >= 128 * 1024 * 1024;
               // Check if we can offer a FastCDC delta signature for an existing same-named file.
               // Computed only after user accepts so the approval dialog pops up instantaneously!
               String? offeredDeltaSigB64;
               if (restored == null &&
+                  !skipDeltaForFastAndroidUsb &&
                   peerSupportsDelta &&
                   peerSupportsDp &&
                   incoming.wholeFileSha256 == 'stream:fast' &&
@@ -1601,6 +1615,10 @@ class MultiPathEngine {
                   dpTotalChunks > 0 &&
                   sessionCrypto != null;
               if (canUseDp) {
+                final dpRecvBufBytes =
+                    (!Platform.isAndroid || (incoming.estimatedMaxMbps ?? 0) >= 40.0)
+                    ? 4 * 1024 * 1024
+                    : 2 * 1024 * 1024;
                 final dpRes = DirectShareFfi.instance.tryStartDpReceiver(
                   destPath: dpDestPath,
                   fileSize: dpSizeBytes,
@@ -1611,6 +1629,7 @@ class MultiPathEngine {
                   initialBitmask: (!deltaActive && bitmask!.completedCount > 0)
                       ? bitmask!.toBytes()
                       : null,
+                  socketBufBytes: dpRecvBufBytes,
                 );
                 if (dpRes != null) {
                   dpRecvHandle = dpRes.$1;

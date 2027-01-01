@@ -404,9 +404,12 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
   }
 
   Future<void> _refreshPairingToken() async {
-    final primaryHost = await UsbTransportHelper.detectPreferredHost(
-      preferAp: _apInfo?.active == true,
-    );
+    final apHost = _apInfo?.active == true ? _apInfo?.host : null;
+    final primaryHost = (apHost != null && apHost.isNotEmpty)
+        ? apHost
+        : await UsbTransportHelper.detectPreferredHost(
+            preferAp: _apInfo?.active == true,
+          );
     final token = PairingToken.create(
       host: primaryHost,
       port: LanDiscovery.defaultTransferPort,
@@ -878,6 +881,10 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
           final engine = MultiPathEngine(
             onSnapshot: (snap) {
               _syncTransferNotification(snap, isSender: false);
+              // Pause UDP discovery beacons during active wireless streaming to reduce radio chatter.
+              if (snap.state == TransferState.transferring) {
+                ref.read(lanDiscoveryProvider).stopReceivingBeacon();
+              }
               if (mounted) {
                 if (snap.aggregateSpeedBps > peakSpeedBps) {
                   peakSpeedBps = snap.aggregateSpeedBps;
@@ -927,6 +934,17 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                 if (_stopAfterActiveTransfer || _appInBackground) {
                   _stopAfterActiveTransfer = false;
                   _stopReceiving();
+                } else if (receiving) {
+                  // Resume LAN discovery beacon once the radio is idle again.
+                  ref.read(lanDiscoveryProvider).startReceivingBeacon(
+                    localId: ref.read(transferDeviceIdProvider),
+                    localName: _localDeviceName(),
+                    transferPort: LanDiscovery.defaultTransferPort,
+                    mediums: ref.read(transferConfigProvider).enabledMediums,
+                    maxEstimatedMbps: caps.estimatedMaxMbps,
+                    hasUsb3: caps.hasUsb3,
+                    cpuCores: caps.cpuCores,
+                  );
                 }
               });
         },
@@ -1661,7 +1679,10 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
               child: CircularProgressIndicator(strokeWidth: 2),
             ),
             const SizedBox(width: Space.xs),
-            Text('Starting temporary Wi-Fi AP…', style: context.mutedCaption),
+            Text(
+              'Starting 5 GHz Wi-Fi Direct / AP…',
+              style: context.mutedCaption,
+            ),
           ],
         ),
       );
@@ -1669,6 +1690,9 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
     final info = _apInfo;
     if (info == null) return const SizedBox.shrink();
     if (info.active) {
+      final modeLabel = info.mode == 'p2p'
+          ? 'Wi-Fi Direct ${info.band ?? '5 GHz'}'
+          : 'Temp AP';
       return Padding(
         padding: const EdgeInsets.symmetric(horizontal: Space.xs),
         child: Row(
@@ -1677,7 +1701,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
             const SizedBox(width: Space.xs),
             Expanded(
               child: Text(
-                'Temp AP: ${info.ssid ?? 'Vaulty-Direct'}'
+                '$modeLabel: ${info.ssid ?? 'Vaulty-Direct'}'
                 '${info.password != null && info.password!.isNotEmpty ? ' · Pass: ${info.password}' : ''}',
                 style: context.mutedCaption,
               ),

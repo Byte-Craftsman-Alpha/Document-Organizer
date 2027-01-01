@@ -6,6 +6,9 @@ class LocalApInfo {
     required this.active,
     this.ssid,
     this.password,
+    this.mode,
+    this.band,
+    this.host,
     this.errorCode,
     this.errorMessage,
   });
@@ -13,6 +16,10 @@ class LocalApInfo {
   final bool active;
   final String? ssid;
   final String? password;
+  /// 'p2p' (5 GHz Wi-Fi Direct Group Owner) | 'ap' (LocalOnlyHotspot fallback)
+  final String? mode;
+  final String? band;
+  final String? host;
   /// 'CONFLICT' | 'PERMISSION_DENIED' | 'UNSUPPORTED' | 'ERROR'
   final String? errorCode;
   final String? errorMessage;
@@ -46,6 +53,9 @@ class LocalApBridge {
           active: true,
           ssid: res['ssid'] as String?,
           password: res['password'] as String?,
+          mode: res['mode'] as String?,
+          band: res['band'] as String?,
+          host: res['host'] as String?,
         );
       }
       return LocalApInfo(
