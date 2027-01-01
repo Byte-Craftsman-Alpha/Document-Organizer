@@ -48,7 +48,8 @@ enum FrameType {
   resume(0x0F),
   completeAck(0x10),
   compressedChunk(0x11),
-  dpReady(0x12);
+  dpReady(0x12),
+  deltaPlan(0x13);
 
   const FrameType(this.code);
   final int code;

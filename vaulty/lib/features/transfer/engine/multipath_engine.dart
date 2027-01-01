@@ -191,12 +191,18 @@ class MultiPathEngine {
     var peerCancelled = false;
     var peerSupportsLz4 = false;
     var peerDpVersion = 0;
+    var peerSupportsDelta = false;
+    String? receivedDeltaSigB64;
+    File? tempDeltaSigFile;
+    File? tempDeltaPatchFile;
+    var deltaActiveOnSender = false;
     final dpReadyCompleter = Completer<int?>();
     var dpSendHandle = 0;
     var dpAdbForwardPort = 0;
     var dpCompleted = false;
     var dpCompletedChunks = 0;
     var dpRetries = 0;
+    var dpHedges = 0;
     var dartDataActive = false;
     String? fatalError;
     var lastProgressMs = DateTime.now().millisecondsSinceEpoch;
@@ -235,8 +241,8 @@ class MultiPathEngine {
           completedChunks: scheduler.completedCount,
           totalChunks: manifest.totalChunks,
           aggregateSpeedBps: currentSendBps(),
-          hedgedChunks: scheduler.hedgedCount,
-          retriedChunks: scheduler.retriedCount,
+          hedgedChunks: dpHedges + scheduler.hedgedCount,
+          retriedChunks: dpRetries + scheduler.retriedCount,
           links: scheduler.metrics,
           pairingPin: sessionCrypto?.pairingPin,
           error: error,
@@ -452,6 +458,12 @@ class MultiPathEngine {
                 peerDpVersion = (remoteDp is int && DirectShareFfi.instance.hasDataPlane)
                     ? remoteDp
                     : 0;
+                peerSupportsDelta =
+                    remoteMap['delta'] == true &&
+                    DirectShareFfi.instance.hasFastCdcDelta &&
+                    waitForApproval &&
+                    useStreamHash &&
+                    manifest.sizeBytes >= 4 * 1024 * 1024;
                 final pubBytes = base64Decode(remoteMap['pub'] as String);
                 sessionCrypto = await TransferCrypto.derive(
                   localPair: localKeyPair,
@@ -476,6 +488,15 @@ class MultiPathEngine {
                     );
               if (frame.type == FrameType.approve) {
                 approved = true;
+                if (peerSupportsDelta && plain.isNotEmpty) {
+                  try {
+                    final m = jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
+                    final b64 = m['deltaSigB64'];
+                    if (b64 is String && b64.isNotEmpty) {
+                      receivedDeltaSigB64 = b64;
+                    }
+                  } catch (_) {}
+                }
                 lastProgressMs = DateTime.now().millisecondsSinceEpoch;
                 sendSpeedSw
                   ..reset()
@@ -599,6 +620,10 @@ class MultiPathEngine {
                     ? 3
                     : (DirectShareFfi.instance.hasDpV2 ? 2 : 1))
                 : 0,
+            'delta': DirectShareFfi.instance.hasFastCdcDelta &&
+                waitForApproval &&
+                useStreamHash &&
+                manifest.sizeBytes >= 4 * 1024 * 1024,
             'codecs': [
               'raw',
               'zlib',
@@ -656,8 +681,75 @@ class MultiPathEngine {
           sessionCrypto != null &&
           !links.any((l) => l.medium == TransferMedium.bluetooth);
       if (canUseDp) {
+        var dpSrcPath = file.path;
+        var dpFileSize = manifest.sizeBytes;
+        var dpChunkSize = manifest.chunkSize;
+        var dpTotalChunks = manifest.totalChunks;
+
+        // If receiver sent a FastCDC signature for an existing same-named file, plan delta first!
+        if (receivedDeltaSigB64 != null && DirectShareFfi.instance.hasFastCdcDelta) {
+          var sentPlan = false;
+          try {
+            final stamp = DateTime.now().microsecondsSinceEpoch;
+            tempDeltaSigFile = File(
+              '${Directory.systemTemp.path}${Platform.pathSeparator}vaulty_sig_$stamp.vcd1',
+            );
+            tempDeltaPatchFile = File(
+              '${Directory.systemTemp.path}${Platform.pathSeparator}vaulty_patch_$stamp.vdpd',
+            );
+            await tempDeltaSigFile.writeAsBytes(
+              base64Decode(receivedDeltaSigB64!),
+              flush: true,
+            );
+            final stats = DirectShareFfi.instance.tryFastCdcPlanDelta(
+              srcPath: file.path,
+              baseSigPath: tempDeltaSigFile.path,
+              outDeltaPath: tempDeltaPatchFile.path,
+            );
+            if (stats != null &&
+                stats.patchBytes > 0 &&
+                stats.patchBytes < (manifest.sizeBytes * 7) ~/ 10) {
+              final srcBlake3 = DirectShareFfi.instance.tryBlake3FileHex(file.path);
+              if (srcBlake3 != null) {
+                dpSrcPath = tempDeltaPatchFile.path;
+                dpFileSize = stats.patchBytes;
+                dpChunkSize = manifest.chunkSize;
+                dpTotalChunks =
+                    (stats.patchBytes + dpChunkSize - 1) ~/ dpChunkSize;
+                deltaActiveOnSender = true;
+                await sendEncrypted(
+                  links.first,
+                  FrameType.deltaPlan,
+                  Uint8List.fromList(
+                    utf8.encode(
+                      jsonEncode({
+                        'use': true,
+                        'patchSize': dpFileSize,
+                        'chunkSize': dpChunkSize,
+                        'totalChunks': dpTotalChunks,
+                        'srcBlake3': srcBlake3,
+                        'reusedPct': (stats.reusedFraction * 100.0),
+                      }),
+                    ),
+                  ),
+                );
+                sentPlan = true;
+              }
+            }
+          } catch (_) {}
+          if (!sentPlan) {
+            try {
+              await sendEncrypted(
+                links.first,
+                FrameType.deltaPlan,
+                Uint8List.fromList(utf8.encode(jsonEncode({'use': false}))),
+              );
+            } catch (_) {}
+          }
+        }
+
         final dpPort = await dpReadyCompleter.future.timeout(
-          const Duration(milliseconds: 500),
+          Duration(milliseconds: receivedDeltaSigB64 != null ? 5000 : 500),
           onTimeout: () => null,
         );
         if (dpPort != null && dpPort > 0 && !_cancelled && !peerCancelled) {
@@ -685,8 +777,8 @@ class MultiPathEngine {
               ? (uniqueHosts.length * 3).clamp(4, 6)
               : 4;
           final perStreamInflight =
-              (maxInFlightBytes ~/ (streamCount * manifest.chunkSize)).clamp(2, 6);
-          final selectedMode = autoCompress
+              (maxInFlightBytes ~/ (streamCount * dpChunkSize)).clamp(2, 6);
+          final selectedMode = (!deltaActiveOnSender && autoCompress)
               ? DirectShareFfi.instance.selectCompressionMode(
                   fileName: manifest.fileName,
                   logicalCores: Platform.numberOfProcessors,
@@ -700,20 +792,20 @@ class MultiPathEngine {
           final compressMode =
               peerDpVersion >= 3 ? (codecMode | 0x100) : codecMode;
           Uint8List? initBm;
-          if (ackedSet.isNotEmpty) {
-            final bm = ChunkBitmask(manifest.totalChunks);
+          if (!deltaActiveOnSender && ackedSet.isNotEmpty) {
+            final bm = ChunkBitmask(dpTotalChunks);
             for (final idx in ackedSet) {
               bm.set(idx);
             }
             initBm = bm.toBytes();
           }
           dpSendHandle = DirectShareFfi.instance.tryStartDpSender(
-            srcPath: file.path,
+            srcPath: dpSrcPath,
             host: hostCsv,
             port: dpPort,
-            fileSize: manifest.sizeBytes,
-            chunkSize: manifest.chunkSize,
-            totalChunks: manifest.totalChunks,
+            fileSize: dpFileSize,
+            chunkSize: dpChunkSize,
+            totalChunks: dpTotalChunks,
             sessionKey: sessionCrypto!.sessionKeyBytes,
             encryptChunks: encryptChunks,
             compressMode: compressMode,
@@ -745,6 +837,7 @@ class MultiPathEngine {
             exactAckedBytes = st.bytesDone;
             dpCompletedChunks = st.chunksDone;
             dpRetries = st.retries;
+            dpHedges = st.hedges;
             if (st.state == DpStats.stateCompleted) {
               dpCompleted = true;
               break;
@@ -846,10 +939,12 @@ class MultiPathEngine {
         transferredBytes: finalState == TransferState.completed
             ? manifest.sizeBytes
             : ackedBytes(),
-        completedChunks: dpCompleted ? dpCompletedChunks : scheduler.completedCount,
+        completedChunks: dpCompleted
+            ? (deltaActiveOnSender ? manifest.totalChunks : dpCompletedChunks)
+            : scheduler.completedCount,
         totalChunks: manifest.totalChunks,
         aggregateSpeedBps: currentSendBps() > 0 ? currentSendBps() : peakSendBps,
-        hedgedChunks: scheduler.hedgedCount,
+        hedgedChunks: dpHedges + scheduler.hedgedCount,
         retriedChunks: dpRetries + scheduler.retriedCount,
         links: scheduler.metrics,
         pairingPin: sessionCrypto?.pairingPin,
@@ -881,6 +976,16 @@ class MultiPathEngine {
       if (dpAdbForwardPort != 0) {
         await UsbTransportHelper.removeAdbForwardPort(dpAdbForwardPort);
         dpAdbForwardPort = 0;
+      }
+      if (tempDeltaSigFile != null) {
+        try {
+          if (await tempDeltaSigFile.exists()) await tempDeltaSigFile.delete();
+        } catch (_) {}
+      }
+      if (tempDeltaPatchFile != null) {
+        try {
+          if (await tempDeltaPatchFile.exists()) await tempDeltaPatchFile.delete();
+        } catch (_) {}
       }
     }
   }
@@ -914,6 +1019,12 @@ class MultiPathEngine {
     var peerCancelled = false;
     var turboMode = false;
     var peerSupportsDp = false;
+    var peerSupportsDelta = false;
+    File? pendingDeltaBase;
+    File? tempDeltaPatchDest;
+    var deltaActive = false;
+    String? deltaExpectedBlake3;
+    Completer<Map<String, dynamic>?>? deltaPlanCompleter;
     var dpRecvHandle = 0;
     Timer? dpPollTimer;
     var receivedBytes = 0;
@@ -1034,6 +1145,10 @@ class MultiPathEngine {
             final remoteDp = helloMap['dp'];
             peerSupportsDp =
                 remoteDp is int && remoteDp >= 1 && DirectShareFfi.instance.hasDataPlane;
+            peerSupportsDelta =
+                helloMap['delta'] == true &&
+                DirectShareFfi.instance.hasFastCdcDelta &&
+                DirectShareFfi.instance.hasDataPlane;
             final kp = await TransferCrypto.generateKeyPair();
             sessionCrypto = await TransferCrypto.derive(
               localPair: kp,
@@ -1054,6 +1169,7 @@ class MultiPathEngine {
                             ? 3
                             : (DirectShareFfi.instance.hasDpV2 ? 2 : 1))
                         : 0,
+                    'delta': DirectShareFfi.instance.hasFastCdcDelta,
                     'codecs': [
                       'raw',
                       'zlib',
@@ -1092,9 +1208,24 @@ class MultiPathEngine {
             lastRecvMs = DateTime.now().millisecondsSinceEpoch;
             emit(TransferState.transferring);
             return;
+          } else if (frame.type == FrameType.deltaPlan) {
+            final c = deltaPlanCompleter;
+            if (c != null && !c.isCompleted) {
+              try {
+                c.complete(
+                  jsonDecode(utf8.decode(plain)) as Map<String, dynamic>,
+                );
+              } catch (_) {
+                c.complete(null);
+              }
+            }
+            return;
           } else if (frame.type == FrameType.cancel) {
             peerCancelled = true;
             if (dpRecvHandle != 0) DirectShareFfi.instance.cancelDp(dpRecvHandle);
+            if (deltaPlanCompleter != null && !deltaPlanCompleter!.isCompleted) {
+              deltaPlanCompleter!.complete(null);
+            }
             if (!manifestReady.isCompleted) manifestReady.complete();
             if (!doneCompleter.isCompleted) doneCompleter.complete();
             return;
@@ -1105,6 +1236,12 @@ class MultiPathEngine {
                 jsonDecode(utf8.decode(plain)) as Map<String, dynamic>,
               );
               manifest = incoming;
+
+              final safeCandidate = File(
+                '${outputDir.path}${Platform.pathSeparator}${SafeFilename.sanitize(incoming.fileName)}',
+              );
+              final resumeCheckpoint = File('${safeCandidate.path}.vaulty-xfer');
+              final restored = await ChunkDiskIO.loadCheckpoint(resumeCheckpoint);
 
               if (onApprovalRequest != null) {
                 emit(TransferState.waitingApproval);
@@ -1121,15 +1258,55 @@ class MultiPathEngine {
                   if (!doneCompleter.isCompleted) doneCompleter.complete();
                   return;
                 }
-                await sendEncrypted(link, FrameType.approve, Uint8List(0));
+              }
+
+              // Check if we can offer a FastCDC delta signature for an existing same-named file.
+              // Computed only after user accepts so the approval dialog pops up instantaneously!
+              String? offeredDeltaSigB64;
+              if (restored == null &&
+                  peerSupportsDelta &&
+                  peerSupportsDp &&
+                  incoming.wholeFileSha256 == 'stream:fast' &&
+                  incoming.sizeBytes >= 4 * 1024 * 1024 &&
+                  await safeCandidate.exists() &&
+                  await safeCandidate.length() >= 1024 * 1024) {
+                final sigFile = File(
+                  '${outputDir.path}${Platform.pathSeparator}.vaulty_sig_${DateTime.now().microsecondsSinceEpoch}.vcd1',
+                );
+                try {
+                  final avgSz = incoming.sizeBytes >= 16 * 1024 * 1024
+                      ? 256 * 1024
+                      : 128 * 1024;
+                  final cnt = DirectShareFfi.instance.tryFastCdcSignature(
+                    basePath: safeCandidate.path,
+                    outSigPath: sigFile.path,
+                    avgChunkSize: avgSz,
+                  );
+                  if (cnt != null && cnt > 0 && await sigFile.length() <= 1024 * 1024) {
+                    offeredDeltaSigB64 = base64Encode(await sigFile.readAsBytes());
+                    pendingDeltaBase = safeCandidate;
+                    deltaPlanCompleter = Completer<Map<String, dynamic>?>();
+                  }
+                } catch (_) {} finally {
+                  try {
+                    if (await sigFile.exists()) await sigFile.delete();
+                  } catch (_) {}
+                }
+              }
+
+              if (onApprovalRequest != null || offeredDeltaSigB64 != null) {
+                await sendEncrypted(
+                  link,
+                  FrameType.approve,
+                  offeredDeltaSigB64 != null
+                      ? Uint8List.fromList(
+                          utf8.encode(jsonEncode({'deltaSigB64': offeredDeltaSigB64})),
+                        )
+                      : Uint8List(0),
+                );
               }
 
               // Check for a resumable checkpoint matching this file's name/size/chunkSize.
-              final safeCandidate = File(
-                '${outputDir.path}${Platform.pathSeparator}${SafeFilename.sanitize(incoming.fileName)}',
-              );
-              final resumeCheckpoint = File('${safeCandidate.path}.vaulty-xfer');
-              final restored = await ChunkDiskIO.loadCheckpoint(resumeCheckpoint);
               if (restored != null &&
                   restored.$1.fileName == incoming.fileName &&
                   restored.$1.sizeBytes == incoming.sizeBytes &&
@@ -1153,21 +1330,48 @@ class MultiPathEngine {
                 checkpointFile = File('${outputFile!.path}.vaulty-xfer');
                 bitmask = ChunkBitmask(incoming.totalChunks);
               }
+
+              var dpDestPath = outputFile!.path;
+              var dpSizeBytes = incoming.sizeBytes;
+              var dpChunkSize = incoming.chunkSize;
+              var dpTotalChunks = incoming.totalChunks;
+              if (offeredDeltaSigB64 != null && deltaPlanCompleter != null) {
+                final plan = await deltaPlanCompleter!.future.timeout(
+                  const Duration(seconds: 20),
+                  onTimeout: () => null,
+                );
+                if (plan != null &&
+                    plan['use'] == true &&
+                    plan['patchSize'] is int &&
+                    plan['chunkSize'] is int &&
+                    plan['totalChunks'] is int &&
+                    plan['srcBlake3'] is String) {
+                  deltaActive = true;
+                  deltaExpectedBlake3 = plan['srcBlake3'] as String;
+                  dpSizeBytes = plan['patchSize'] as int;
+                  dpChunkSize = plan['chunkSize'] as int;
+                  dpTotalChunks = plan['totalChunks'] as int;
+                  tempDeltaPatchDest = File('${outputFile!.path}.vaulty-delta.tmp');
+                  dpDestPath = tempDeltaPatchDest!.path;
+                  bitmask = ChunkBitmask(dpTotalChunks);
+                }
+              }
+
               // Fast path: start zero-copy multi-threaded Rust data-plane receiver for stream:fast transfers.
               final canUseDp =
                   peerSupportsDp &&
                   incoming.wholeFileSha256 == 'stream:fast' &&
-                  incoming.totalChunks > 0 &&
+                  dpTotalChunks > 0 &&
                   sessionCrypto != null;
               if (canUseDp) {
                 final dpRes = DirectShareFfi.instance.tryStartDpReceiver(
-                  destPath: outputFile!.path,
-                  fileSize: incoming.sizeBytes,
-                  chunkSize: incoming.chunkSize,
-                  totalChunks: incoming.totalChunks,
+                  destPath: dpDestPath,
+                  fileSize: dpSizeBytes,
+                  chunkSize: dpChunkSize,
+                  totalChunks: dpTotalChunks,
                   sessionKey: sessionCrypto!.sessionKeyBytes,
                   encryptChunks: !turboMode,
-                  initialBitmask: bitmask!.completedCount > 0
+                  initialBitmask: (!deltaActive && bitmask!.completedCount > 0)
                       ? bitmask!.toBytes()
                       : null,
                 );
@@ -1195,11 +1399,11 @@ class MultiPathEngine {
                       if (st.state == DpStats.stateCompleted) {
                         final bmBytes = DirectShareFfi.instance.copyDpBitmask(
                           dpRecvHandle,
-                          incoming.totalChunks,
+                          dpTotalChunks,
                         );
                         if (bmBytes != null) {
                           bitmask = ChunkBitmask.fromBytes(
-                            incoming.totalChunks,
+                            dpTotalChunks,
                             bmBytes,
                           );
                         }
@@ -1506,17 +1710,36 @@ class MultiPathEngine {
       await closeRafSafely(flush: true);
 
       emit(TransferState.verifying, force: true);
-      final useFullSha =
-          manifest!.wholeFileSha256 != 'stream:fast' &&
-          !manifest!.wholeFileSha256.startsWith('fast:') &&
-          manifest!.sizeBytes <= 64 * 1024 * 1024;
-      final valid = bitmask!.isComplete &&
-          (useFullSha
-              ? await ChunkDiskIO.verifyWholeFile(
-                  outputFile!,
-                  manifest!.wholeFileSha256,
-                )
-              : true);
+      final bool valid;
+      if (deltaActive &&
+          pendingDeltaBase != null &&
+          tempDeltaPatchDest != null &&
+          deltaExpectedBlake3 != null) {
+        final applied = DirectShareFfi.instance.tryFastCdcApplyDelta(
+          basePath: pendingDeltaBase!.path,
+          deltaPath: tempDeltaPatchDest!.path,
+          outDestPath: outputFile!.path,
+        );
+        valid = bitmask!.isComplete &&
+            applied &&
+            DirectShareFfi.instance.tryBlake3FileHex(outputFile!.path) ==
+                deltaExpectedBlake3;
+        try {
+          if (await tempDeltaPatchDest!.exists()) await tempDeltaPatchDest!.delete();
+        } catch (_) {}
+      } else {
+        final useFullSha =
+            manifest!.wholeFileSha256 != 'stream:fast' &&
+            !manifest!.wholeFileSha256.startsWith('fast:') &&
+            manifest!.sizeBytes <= 64 * 1024 * 1024;
+        valid = bitmask!.isComplete &&
+            (useFullSha
+                ? await ChunkDiskIO.verifyWholeFile(
+                    outputFile!,
+                    manifest!.wholeFileSha256,
+                  )
+                : true);
+      }
       if (valid) {
         if (checkpointFile != null && await checkpointFile!.exists()) {
           await checkpointFile!.delete();
@@ -1540,7 +1763,7 @@ class MultiPathEngine {
         fileName: manifest!.fileName,
         totalBytes: manifest!.sizeBytes,
         transferredBytes: manifest!.sizeBytes,
-        completedChunks: bitmask!.completedCount,
+        completedChunks: deltaActive ? manifest!.totalChunks : bitmask!.completedCount,
         totalChunks: manifest!.totalChunks,
         aggregateSpeedBps: peakBps,
         pairingPin: sessionCrypto?.pairingPin,
@@ -1556,6 +1779,11 @@ class MultiPathEngine {
         final h = dpRecvHandle;
         dpRecvHandle = 0;
         DirectShareFfi.instance.freeDp(h);
+      }
+      if (tempDeltaPatchDest != null) {
+        try {
+          if (await tempDeltaPatchDest!.exists()) await tempDeltaPatchDest!.delete();
+        } catch (_) {}
       }
       _controlSender = null;
       _forceCancel = null;

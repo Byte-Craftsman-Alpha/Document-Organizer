@@ -78,6 +78,7 @@ pub struct DpStats {
     pub raw_chunks: u64,
     pub retries: u64,
     pub error_code: u64,
+    pub hedges: u64,
 }
 
 struct SharedState {
@@ -92,6 +93,7 @@ struct SharedState {
     raw_chunks: AtomicU64,
     retries: AtomicU64,
     error_code: AtomicU64,
+    hedges: AtomicU64,
     bitmask: Vec<AtomicU8>,
 }
 
@@ -117,6 +119,7 @@ impl SharedState {
             raw_chunks: AtomicU64::new(0),
             retries: AtomicU64::new(0),
             error_code: AtomicU64::new(0),
+            hedges: AtomicU64::new(0),
             bitmask,
         }
     }
@@ -145,6 +148,7 @@ impl SharedState {
             raw_chunks: self.raw_chunks.load(Ordering::Relaxed),
             retries: self.retries.load(Ordering::Relaxed),
             error_code: self.error_code.load(Ordering::Relaxed),
+            hedges: self.hedges.load(Ordering::Relaxed),
         }
     }
 }
@@ -594,14 +598,54 @@ struct SenderQueue {
     hedged: HashSet<usize>,
     stream_inflight: HashMap<u16, usize>,
     stream_ewma_bps: HashMap<u16, f64>,
+    stream_acks: HashMap<u16, u64>,
+    pruned_streams: HashSet<u16>,
     acked: Vec<bool>,
     acked_count: usize,
     active_streams: usize,
 }
 
 impl SenderQueue {
+    fn best_fast_bps(&self) -> f64 {
+        self.stream_ewma_bps
+            .iter()
+            .filter(|(sid, _)| {
+                !self.pruned_streams.contains(sid)
+                    && self.stream_acks.get(sid).copied().unwrap_or(0) >= 2
+            })
+            .map(|(_, &bps)| bps)
+            .fold(0.0f64, f64::max)
+    }
+
+    fn maybe_prune_slow_stream(&mut self, stream_id: u16) -> bool {
+        if self.pruned_streams.contains(&stream_id) {
+            return true;
+        }
+        let unpruned_active = self.active_streams.saturating_sub(self.pruned_streams.len());
+        if unpruned_active < 2 {
+            return false;
+        }
+        let best_bps = self.best_fast_bps();
+        if best_bps < 5.0 * 1024.0 * 1024.0 {
+            return false;
+        }
+        let my_acks = self.stream_acks.get(&stream_id).copied().unwrap_or(0);
+        if my_acks >= 2 {
+            if let Some(&my_bps) = self.stream_ewma_bps.get(&stream_id) {
+                if best_bps > my_bps.max(64.0 * 1024.0) * 15.0 {
+                    self.pruned_streams.insert(stream_id);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn pick_tail_hedge(&mut self, stream_id: u16, total_chunks: usize) -> Option<usize> {
-        if self.active_streams < 2 || self.acked_count >= total_chunks {
+        if self.active_streams < 2
+            || self.acked_count >= total_chunks
+            || self.pruned_streams.contains(&stream_id)
+        {
             return None;
         }
         let my_bps = self
@@ -610,9 +654,11 @@ impl SenderQueue {
             .copied()
             .unwrap_or(20.0 * 1024.0 * 1024.0)
             .max(512.0 * 1024.0);
+        let fast_peer_exists = self.best_fast_bps() >= 5.0 * 1024.0 * 1024.0;
         let now = Instant::now();
         let queue_empty = self.pending.is_empty();
         let mut best: Option<(usize, f64)> = None;
+        let mut newly_pruned: Vec<u16> = Vec::new();
         for (&idx, flights) in &self.in_flight {
             if self.acked[idx] || self.hedged.contains(&idx) {
                 continue;
@@ -624,25 +670,47 @@ impl SenderQueue {
                 continue;
             };
             let elapsed = now.duration_since(first.started).as_secs_f64();
+            let owner_pruned = self.pruned_streams.contains(&first.owner);
             let owner_bps = self
                 .stream_ewma_bps
                 .get(&first.owner)
                 .copied()
                 .unwrap_or(10.0 * 1024.0 * 1024.0)
                 .max(128.0 * 1024.0);
-            // When queue still has chunks, only rescue clearly stalled/slow-link chunks.
-            if !queue_empty && (elapsed < 1.5 || owner_bps >= 2.0 * 1024.0 * 1024.0) {
+            // If a slow secondary link hasn't finished a chunk in >= 0.50s while a fast link
+            // (>= 5 MB/s) is running, prune that link so it stops hurting combo throughput!
+            let inferred_bps = (first.bytes as f64) / elapsed.max(0.001);
+            if !owner_pruned
+                && fast_peer_exists
+                && elapsed >= 0.50
+                && my_bps >= 5.0 * 1024.0 * 1024.0
+                && my_bps > inferred_bps * 15.0
+                && self.active_streams.saturating_sub(self.pruned_streams.len() + newly_pruned.len()) >= 2
+            {
+                newly_pruned.push(first.owner);
+            }
+            let owner_now_pruned = owner_pruned || newly_pruned.contains(&first.owner);
+            // When queue still has chunks, immediately rescue chunks from pruned or clearly slow streams.
+            if !queue_empty
+                && !owner_now_pruned
+                && (elapsed < 1.5 || owner_bps >= 2.0 * 1024.0 * 1024.0)
+            {
                 continue;
             }
-            if queue_empty && elapsed < 0.030 {
+            if queue_empty && !owner_now_pruned && elapsed < 0.030 {
                 continue;
             }
             let owner_rem = ((first.bytes as f64) / owner_bps - elapsed).max(0.0);
             let my_eta = (first.bytes as f64) / my_bps;
-            let worth_it = owner_rem > my_eta * 1.35 || (elapsed > 1.5 && my_bps > owner_bps * 3.0);
+            let worth_it = owner_now_pruned
+                || owner_rem > my_eta * 1.35
+                || (elapsed > 1.5 && my_bps > owner_bps * 3.0);
             if worth_it && best.map(|(_, s)| elapsed > s).unwrap_or(true) {
                 best = Some((idx, elapsed));
             }
+        }
+        for sid in newly_pruned {
+            self.pruned_streams.insert(sid);
         }
         if let Some((idx, _)) = best {
             let sz = self
@@ -1248,6 +1316,8 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
             hedged: HashSet::new(),
             stream_inflight: HashMap::new(),
             stream_ewma_bps: HashMap::new(),
+            stream_acks: HashMap::new(),
+            pruned_streams: HashSet::new(),
             acked,
             acked_count,
             active_streams: connected.len(),
@@ -1344,6 +1414,7 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
                                 let sample = (f.bytes as f64) / dt;
                                 let prev = q.stream_ewma_bps.get(&stream_id).copied().unwrap_or(sample);
                                 q.stream_ewma_bps.insert(stream_id, 0.7 * prev + 0.3 * sample);
+                                *q.stream_acks.entry(stream_id).or_insert(0) += 1;
                             }
                         }
                     }
@@ -1409,6 +1480,7 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
                 shared_r.retries.fetch_add(1, Ordering::Relaxed);
             }
             q.stream_inflight.insert(stream_id, 0);
+            q.pruned_streams.insert(stream_id);
             q.active_streams = q.active_streams.saturating_sub(1);
             if q.active_streams == 0
                 && q.acked_count < total_chunks
@@ -1456,6 +1528,18 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
                             break None;
                         }
                         let my_inflight = *q.stream_inflight.get(&stream_id).unwrap_or(&0);
+                        // Auto-prune ultra-weak secondary links (>15x slower than fastest stream).
+                        if q.maybe_prune_slow_stream(stream_id) {
+                            if q.acked_count >= total_chunks {
+                                shared_w.state.store(STATE_COMPLETED, Ordering::Release);
+                                break None;
+                            }
+                            let (g, _) = cv
+                                .wait_timeout(q, Duration::from_millis(50))
+                                .unwrap_or_else(|e| e.into_inner());
+                            q = g;
+                            continue;
+                        }
                         // Dynamically throttle slow links (< 2 MB/s -> 1 chunk, < 10 MB/s -> 2 chunks)
                         // so weak Wi-Fi streams never hoard tail chunks during Wi-Fi + USB combo!
                         let stream_cap = match q.stream_ewma_bps.get(&stream_id).copied() {
@@ -1464,6 +1548,11 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
                             _ => inflight_cap,
                         };
                         if !shared_w.paused.load(Ordering::Acquire) && my_inflight < stream_cap {
+                            // Fast streams rescue pruned/stalled chunks immediately before popping pending!
+                            if let Some(h_idx) = q.pick_tail_hedge(stream_id, total_chunks) {
+                                shared_w.hedges.fetch_add(1, Ordering::Relaxed);
+                                break Some(h_idx);
+                            }
                             if let Some(idx) = q.pending.pop_front() {
                                 if q.acked[idx] {
                                     continue;
@@ -1479,11 +1568,10 @@ pub unsafe extern "C" fn vaulty_dp_send_start(
                                 *q.stream_inflight.entry(stream_id).or_insert(0) += 1;
                                 break Some(idx);
                             }
-                            // Allow fast streams to rescue slow-link tail chunks even with 1 in flight.
-                            if my_inflight <= 1 {
-                                if let Some(h_idx) = q.pick_tail_hedge(stream_id, total_chunks) {
-                                    break Some(h_idx);
-                                }
+                        } else if !shared_w.paused.load(Ordering::Acquire) && my_inflight <= 1 {
+                            if let Some(h_idx) = q.pick_tail_hedge(stream_id, total_chunks) {
+                                shared_w.hedges.fetch_add(1, Ordering::Relaxed);
+                                break Some(h_idx);
                             }
                         }
                         if q.acked_count >= total_chunks {

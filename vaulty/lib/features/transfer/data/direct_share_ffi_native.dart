@@ -236,6 +236,8 @@ final class DpStatsStruct extends ffi.Struct {
   external int retries;
   @ffi.Uint64()
   external int errorCode;
+  @ffi.Uint64()
+  external int hedges;
 }
 
 /// Dart snapshot of an active Rust data-plane transfer session.
@@ -249,6 +251,7 @@ class DpStats {
     required this.rawChunks,
     required this.retries,
     required this.errorCode,
+    this.hedges = 0,
   });
 
   static const int stateRunning = 0;
@@ -265,6 +268,7 @@ class DpStats {
   final int rawChunks;
   final int retries;
   final int errorCode;
+  final int hedges;
 }
 
 typedef _VaultyDpCapsNative = ffi.Uint32 Function();
@@ -1221,6 +1225,7 @@ class DirectShareFfi {
       rawChunks: s.rawChunks,
       retries: s.retries,
       errorCode: s.errorCode,
+      hedges: s.hedges,
     );
   }
 

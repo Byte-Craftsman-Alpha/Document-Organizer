@@ -10,6 +10,7 @@ class DpStats {
     required this.rawChunks,
     required this.retries,
     required this.errorCode,
+    this.hedges = 0,
   });
 
   static const int stateRunning = 0;
@@ -26,6 +27,7 @@ class DpStats {
   final int rawChunks;
   final int retries;
   final int errorCode;
+  final int hedges;
 }
 
 class DeltaStats {
