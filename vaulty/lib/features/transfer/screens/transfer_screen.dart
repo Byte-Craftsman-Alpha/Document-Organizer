@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:ui' show ImageFilter;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -49,6 +50,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
   bool _apSuspendedInBackground = false;
   bool _appInBackground = false;
   bool _stopAfterActiveTransfer = false;
+  String? _apConnectedLabel;
   int _lastNotifMs = 0;
   TransferState? _lastNotifState;
   bool receiving = false;
@@ -57,6 +59,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
   String? _resolvedDeviceName;
   (String host, int port)? _lastTarget;
   List<TransferHistoryEntry> _history = const [];
+
+  bool get _apReady => !Platform.isAndroid || !_apStarting;
 
   @override
   void initState() {
@@ -381,8 +385,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
     }
   }
 
-  Future<void> _startTempAp() async {
-    if (_apStarting) return;
+  Future<void> _startTempAp({bool force = false}) async {
+    if (_apStarting && !force) return;
     setState(() => _apStarting = true);
     final info = await LocalApBridge.startTemporaryAp();
     if (!mounted) return;
@@ -619,13 +623,17 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
     }
     if (token.apSsid != null && token.apSsid!.isNotEmpty) {
       if (Platform.isAndroid) {
+        setState(() => _apConnectedLabel = null);
         notice(context, 'Connecting to receiver AP (${token.apSsid})…');
         final joined = await LocalApBridge.connectToAp(
           ssid: token.apSsid!,
           password: token.apPassword ?? '',
         );
         if (!mounted) return;
-        if (!joined) {
+        if (joined) {
+          HapticFeedback.lightImpact();
+          setState(() => _apConnectedLabel = 'Connected to ${token.apSsid}');
+        } else {
           notice(
             context,
             'Could not auto-join ${token.apSsid}. Trying current LAN / USB…',
@@ -657,6 +665,11 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
     ref.read(transferSnapshotProvider.notifier).state = TransferSnapshot(
       state: TransferState.preparing,
       fileName: fileName,
+      totalBytes: fileSize,
+      stageIndex: 0,
+      stageTitle: 'Connecting to receiver…',
+      stageDetail:
+          'Opening Wi-Fi / USB streams · Next: Chunking & X25519 handshake',
     );
 
     final links = <TransferLink>[];
@@ -760,6 +773,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
         overrideChunkSize: overrideChunkBytes,
         waitForApproval: true,
         senderName: _localDeviceName(),
+        localName: _localDeviceName(),
         estimatedMaxMbps: caps?.estimatedMaxMbps,
       );
       sw.stop();
@@ -780,7 +794,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
             TransferState.completed =>
               'Sent ${result.fileName} in ${(sw.elapsedMilliseconds / 1000).toStringAsFixed(1)}s',
             TransferState.declined => 'Receiver rejected the file',
-            TransferState.cancelled => 'Transfer cancelled',
+            TransferState.cancelled => result.error ?? 'Transfer cancelled',
             _ => result.error ?? 'Connection lost — transfer ended',
           },
         );
@@ -811,6 +825,9 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
 
   Future<void> _startReceiving() async {
     if (receiving) return;
+    if (Platform.isAndroid) {
+      setState(() => _apStarting = true);
+    }
     try {
       final server = await ServerSocket.bind(
         InternetAddress.anyIPv4,
@@ -835,7 +852,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
       }
 
       // Kick off temporary Wi-Fi AP creation in parallel (conflict-safe).
-      _startTempAp();
+      _startTempAp(force: true);
 
       final outDir = await _resolveOutputDir();
       var linkId = 1;
@@ -875,6 +892,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                 outputDir: outDir,
                 links: [link],
                 enableEncryption: true,
+                localName: _localDeviceName(),
                 onApprovalRequest: _confirmIncomingFile,
               )
               .then((result) async {
@@ -896,7 +914,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                       TransferState.completed =>
                         'Saved ${result.fileName} (${(recvSw.elapsedMilliseconds / 1000).toStringAsFixed(1)}s)',
                       TransferState.declined => 'Rejected ${result.fileName}',
-                      TransferState.cancelled => 'Transfer cancelled',
+                      TransferState.cancelled => result.error ?? 'Transfer cancelled',
                       _ => result.error ?? 'Connection lost',
                     },
                   );
@@ -916,13 +934,14 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
       );
     } catch (e) {
       if (mounted) {
+        setState(() => _apStarting = false);
         notice(context, 'Could not start receiver: $e');
       }
     }
   }
 
   Future<void> _stopReceiving() async {
-    _activeReceiveEngine?.cancel();
+    _activeReceiveEngine?.cancel(cancelledBy: _localDeviceName());
     _activeReceiveEngine = null;
     _activePairingToken = null;
     _apInfo = null;
@@ -1106,21 +1125,28 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                     Row(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        Container(
-                          width: 8,
-                          height: 8,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: receiving
-                                ? context.tokens.mint
-                                : context.colors.outline,
+                        if (!_apReady || !receiving)
+                          const SizedBox(
+                            width: 12,
+                            height: 12,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        else
+                          Container(
+                            width: 8,
+                            height: 8,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: context.tokens.mint,
+                            ),
                           ),
-                        ),
                         const SizedBox(width: Space.xs),
                         Text(
-                          receiving
-                              ? 'Ready to receive · Port ${LanDiscovery.defaultTransferPort}'
-                              : 'Starting receiver…',
+                          !receiving
+                              ? 'Starting receiver…'
+                              : !_apReady
+                              ? 'Initializing sharing point…'
+                              : 'Ready to scan · Port ${LanDiscovery.defaultTransferPort}',
                           style: context.type.labelLarge?.copyWith(
                             fontWeight: FontWeight.w600,
                           ),
@@ -1128,24 +1154,103 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                       ],
                     ),
                     const SizedBox(height: Space.md),
-                    Container(
-                      padding: const EdgeInsets.all(Space.sm),
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: Corners.card,
-                      ),
-                      child: QrImageView(
-                        data: _activePairingToken!.toUriString(),
-                        version: QrVersions.auto,
-                        size: 200,
-                        backgroundColor: Colors.white,
-                        eyeStyle: const QrEyeStyle(
-                          eyeShape: QrEyeShape.square,
-                          color: Color(0xFF141218),
-                        ),
-                        dataModuleStyle: const QrDataModuleStyle(
-                          dataModuleShape: QrDataModuleShape.square,
-                          color: Color(0xFF141218),
+                    RepaintBoundary(
+                      child: TweenAnimationBuilder<double>(
+                        tween: Tween<double>(end: _apReady && receiving ? 0.0 : 1.0),
+                        duration: MediaQuery.disableAnimationsOf(context)
+                            ? Duration.zero
+                            : const Duration(milliseconds: 600),
+                        curve: Curves.easeOutCubic,
+                        builder: (ctx, blurT, child) {
+                          final sigma = blurT * 11.0;
+                          final scale = 1.0 - (blurT * 0.05);
+                          return Stack(
+                            alignment: Alignment.center,
+                            children: [
+                              Transform.scale(
+                                scale: scale,
+                                child: ImageFiltered(
+                                  imageFilter: ImageFilter.blur(
+                                    sigmaX: sigma,
+                                    sigmaY: sigma,
+                                  ),
+                                  child: Opacity(
+                                    opacity: 1.0 - (blurT * 0.45),
+                                    child: child,
+                                  ),
+                                ),
+                              ),
+                              if (blurT > 0.02)
+                                IgnorePointer(
+                                  child: Opacity(
+                                    opacity: blurT.clamp(0.0, 1.0),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: Space.md,
+                                        vertical: Space.sm,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: ctx.colors.surface.withValues(alpha: 0.92),
+                                        borderRadius: Corners.card,
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: Colors.black.withValues(alpha: 0.08),
+                                            blurRadius: 12,
+                                          ),
+                                        ],
+                                      ),
+                                      child: Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          const SizedBox(
+                                            width: 24,
+                                            height: 24,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2.5,
+                                            ),
+                                          ),
+                                          const SizedBox(height: Space.xs),
+                                          Text(
+                                            !receiving
+                                                ? 'Starting listener…'
+                                                : 'Creating sharing point…',
+                                            style: ctx.type.labelLarge?.copyWith(
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            'QR unlocks when ready',
+                                            style: ctx.mutedCaption,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          );
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.all(Space.sm),
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            borderRadius: Corners.card,
+                          ),
+                          child: QrImageView(
+                            data: _activePairingToken!.toUriString(),
+                            version: QrVersions.auto,
+                            size: 200,
+                            backgroundColor: Colors.white,
+                            eyeStyle: const QrEyeStyle(
+                              eyeShape: QrEyeShape.square,
+                              color: Color(0xFF141218),
+                            ),
+                            dataModuleStyle: const QrDataModuleStyle(
+                              dataModuleShape: QrDataModuleShape.square,
+                              color: Color(0xFF141218),
+                            ),
+                          ),
                         ),
                       ),
                     ),
@@ -1168,20 +1273,22 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         TextButton.icon(
-                          onPressed: () {
-                            Clipboard.setData(
-                              ClipboardData(
-                                text: _activePairingToken!.toUriString(),
-                              ),
-                            );
-                            notice(context, 'QR pairing data copied (3 min TTL)');
-                          },
+                          onPressed: !_apReady
+                              ? null
+                              : () {
+                                  Clipboard.setData(
+                                    ClipboardData(
+                                      text: _activePairingToken!.toUriString(),
+                                    ),
+                                  );
+                                  notice(context, 'QR pairing data copied (3 min TTL)');
+                                },
                           icon: const Icon(AppIcons.copy, size: 16),
                           label: const Text('Copy QR data'),
                         ),
                         const SizedBox(width: Space.xs),
                         TextButton.icon(
-                          onPressed: _refreshPairingToken,
+                          onPressed: !_apReady ? null : _refreshPairingToken,
                           icon: const Icon(AppIcons.refresh, size: 16),
                           label: const Text('New QR'),
                         ),
@@ -1193,6 +1300,12 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
             if (showProgress) _buildProgressCard(context, snap),
           ] else ...[
             _buildCompactBar(context, caps, config),
+            if (_apConnectedLabel != null)
+              _ConnectionRippleBanner(
+                key: ValueKey('ap-$_apConnectedLabel'),
+                label: _apConnectedLabel!,
+                subtitle: 'Direct wireless link established',
+              ),
             if (showProgress) _buildProgressCard(context, snap),
 
             // Single 3-tab card: Nearby | Scan QR (lazy camera) | Manual
@@ -1698,12 +1811,23 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
         snap.state == TransferState.verifying;
     final remainingChunks =
         (snap.totalChunks - snap.completedChunks).clamp(0, snap.totalChunks);
+    final showConnectedRipple = snap.pairingPin != null &&
+        (snap.state == TransferState.waitingApproval ||
+            snap.state == TransferState.transferring);
 
     return RepaintBoundary(
       child: AppCard(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (showConnectedRipple) ...[
+              _ConnectionRippleBanner(
+                key: ValueKey('pin-${snap.pairingPin}'),
+                label: 'Connected · PIN ${snap.pairingPin}',
+                subtitle: 'End-to-end encrypted session established',
+              ),
+              const SizedBox(height: Space.sm),
+            ],
             Row(
               children: [
                 Expanded(
@@ -1721,6 +1845,13 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                   tone: _stateTone(snap.state),
                 ),
               ],
+            ),
+            const SizedBox(height: Space.sm),
+            _PipelineStepper(
+              stageIndex: snap.stageIndex,
+              state: snap.state,
+              stageTitle: snap.stageTitle,
+              stageDetail: snap.stageDetail,
             ),
             const SizedBox(height: Space.sm),
             if (isIndeterminate)
@@ -1836,8 +1967,9 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                       icon: AppIcons.close,
                       danger: true,
                       onPressed: () {
-                        _activeSendEngine?.cancel();
-                        _activeReceiveEngine?.cancel();
+                        final me = _localDeviceName();
+                        _activeSendEngine?.cancel(cancelledBy: me);
+                        _activeReceiveEngine?.cancel(cancelledBy: me);
                       },
                     ),
                   ),
@@ -1910,4 +2042,298 @@ class _InfoRow extends StatelessWidget {
       ),
     ],
   );
+}
+
+/// Compact AirDrop-style expanding concentric ripple shown once a peer connects.
+class _ConnectionRippleBanner extends StatefulWidget {
+  const _ConnectionRippleBanner({
+    super.key,
+    required this.label,
+    required this.subtitle,
+  });
+
+  final String label;
+  final String subtitle;
+
+  @override
+  State<_ConnectionRippleBanner> createState() =>
+      _ConnectionRippleBannerState();
+}
+
+class _ConnectionRippleBannerState extends State<_ConnectionRippleBanner>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+  int _pulsesDone = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1100),
+    )..addStatusListener((status) {
+        if (status == AnimationStatus.completed) {
+          _pulsesDone++;
+          if (_pulsesDone < 2 && mounted) {
+            _ctrl.forward(from: 0);
+          }
+        }
+      });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!MediaQuery.disableAnimationsOf(context) &&
+        !_ctrl.isAnimating &&
+        _pulsesDone == 0) {
+      _ctrl.forward();
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final mint = context.tokens.mint;
+    return RepaintBoundary(
+      child: Container(
+        padding: const EdgeInsets.symmetric(
+          horizontal: Space.sm + 2,
+          vertical: Space.sm,
+        ),
+        decoration: BoxDecoration(
+          color: mint.withValues(alpha: 0.14),
+          borderRadius: Corners.card,
+          border: Border.all(color: mint.withValues(alpha: 0.35)),
+        ),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 44,
+              height: 44,
+              child: AnimatedBuilder(
+                animation: _ctrl,
+                builder: (_, _) => CustomPaint(
+                  painter: _RipplePainter(
+                    progress: _ctrl.value,
+                    color: mint,
+                  ),
+                  child: Center(
+                    child: Transform.scale(
+                      scale: _ctrl.isAnimating
+                          ? 0.92 +
+                              0.08 *
+                                  Curves.easeOutBack.transform(
+                                    _ctrl.value.clamp(0.0, 1.0),
+                                  )
+                          : 1.0,
+                      child: Container(
+                        width: 26,
+                        height: 26,
+                        decoration: BoxDecoration(
+                          color: mint,
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(
+                          AppIcons.check,
+                          size: 15,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: Space.sm),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    widget.label,
+                    style: context.type.labelLarge?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  Text(widget.subtitle, style: context.mutedCaption),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _RipplePainter extends CustomPainter {
+  const _RipplePainter({required this.progress, required this.color});
+  final double progress;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final maxR = size.width / 2;
+    for (final offset in const [0.0, 0.35]) {
+      final t = (progress - offset).clamp(0.0, 1.0);
+      if (t <= 0 || t >= 1.0) continue;
+      final eased = Curves.easeOutCubic.transform(t);
+      final paint = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.0 * (1.0 - eased)
+        ..color = color.withValues(alpha: (1.0 - eased) * 0.75);
+      canvas.drawCircle(center, 12.0 + (maxR - 12.0) * eased, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _RipplePainter old) =>
+      old.progress != progress || old.color != color;
+}
+
+/// 5-step transfer pipeline wizard showing active work & what happens next.
+class _PipelineStepper extends StatelessWidget {
+  const _PipelineStepper({
+    required this.stageIndex,
+    required this.state,
+    this.stageTitle,
+    this.stageDetail,
+  });
+
+  final int stageIndex;
+  final TransferState state;
+  final String? stageTitle;
+  final String? stageDetail;
+
+  static const _steps = ['Connect', 'Prepare', 'Approve', 'Stream', 'Verify'];
+
+  String _nextHint(int idx) => switch (idx) {
+        0 => 'Next: Chunk file & check delta/compression',
+        1 => 'Next: Confirm pairing PIN on receiver',
+        2 => 'Next: Stream encrypted chunks over Wi-Fi/USB',
+        3 => 'Next: Reconstruct & verify checksum',
+        4 => 'Next: Save verified file',
+        _ => '',
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final mint = context.tokens.mint;
+    final primary = context.colors.primary;
+    final errorColor = context.colors.error;
+    final isFailed = state == TransferState.failed ||
+        state == TransferState.cancelled ||
+        state == TransferState.declined;
+    final isDone = state == TransferState.completed;
+    final activeIdx = isDone ? _steps.length : stageIndex.clamp(0, _steps.length - 1);
+
+    return Container(
+      padding: const EdgeInsets.all(Space.sm),
+      decoration: BoxDecoration(
+        color: context.colors.surfaceContainer,
+        borderRadius: Corners.card,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              for (var i = 0; i < _steps.length; i++) ...[
+                Expanded(
+                  child: Column(
+                    children: [
+                      Container(
+                        width: 22,
+                        height: 22,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: i < activeIdx
+                              ? mint
+                              : i == activeIdx
+                              ? (isFailed ? errorColor : primary)
+                              : context.colors.outlineVariant,
+                        ),
+                        child: Center(
+                          child: i < activeIdx
+                              ? const Icon(
+                                  AppIcons.check,
+                                  size: 13,
+                                  color: Colors.white,
+                                )
+                              : i == activeIdx && isFailed
+                              ? const Icon(
+                                  AppIcons.close,
+                                  size: 13,
+                                  color: Colors.white,
+                                )
+                              : Text(
+                                  '${i + 1}',
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        _steps[i],
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: context.type.labelSmall?.copyWith(
+                          fontWeight: i == activeIdx
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                          color: i == activeIdx
+                              ? context.colors.onSurface
+                              : context.colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (i < _steps.length - 1)
+                  Container(
+                    width: 10,
+                    height: 2,
+                    margin: const EdgeInsets.only(bottom: 16),
+                    color: i < activeIdx
+                        ? mint
+                        : context.colors.outlineVariant.withValues(alpha: 0.5),
+                  ),
+              ],
+            ],
+          ),
+          if (stageTitle != null || stageDetail != null || !isDone && !isFailed) ...[
+            const SizedBox(height: Space.xs),
+            if (stageTitle != null)
+              Text(
+                stageTitle!,
+                style: context.type.labelMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                  color: isFailed ? errorColor : context.colors.onSurface,
+                ),
+              ),
+            if (stageDetail != null)
+              Text(stageDetail!, style: context.mutedCaption),
+            if (!isDone && !isFailed && activeIdx < _steps.length)
+              Text(
+                _nextHint(activeIdx),
+                style: context.type.labelSmall?.copyWith(
+                  color: context.colors.onSurfaceVariant,
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
 }

@@ -36,7 +36,11 @@ class MultiPathEngine {
   String? _activePin;
   void Function(TransferLink link)? _receiverAttacher;
   final _pendingReceiverLinks = <TransferLink>[];
-  Future<void> Function(FrameType type)? _controlSender;
+  Future<void> Function(FrameType type, [Uint8List? payload])? _controlSender;
+  Future<void>? _pendingCancelFlush;
+  String? _localName;
+  String? _localRole;
+  String? _cancelledBy;
   void Function()? _forceCancel;
   void Function()? _onPausedChanged;
 
@@ -81,22 +85,62 @@ class MultiPathEngine {
     } catch (_) {}
   }
 
-  /// Cancels active transfer immediately and notifies the remote peer over the wire.
-  void cancel() {
+  static String _formatCancelMessage({
+    required bool localCancelled,
+    String? cancelledBy,
+    String? cancelledRole,
+  }) {
+    if (localCancelled) {
+      return cancelledBy != null && cancelledBy.isNotEmpty
+          ? 'Cancelled by you ($cancelledBy)'
+          : 'Cancelled by you';
+    }
+    if (cancelledBy != null && cancelledBy.isNotEmpty) {
+      return cancelledRole != null && cancelledRole.isNotEmpty
+          ? 'Cancelled by $cancelledBy ($cancelledRole)'
+          : 'Cancelled by $cancelledBy';
+    }
+    return 'Cancelled by remote device';
+  }
+
+  static (String? by, String? role) _parseCancelPayload(
+    Uint8List plain, {
+    required String fallbackRole,
+  }) {
+    if (plain.isEmpty) return (null, fallbackRole);
+    try {
+      final map = jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
+      final by = map['by'] is String ? (map['by'] as String).trim() : null;
+      final role = map['role'] is String ? (map['role'] as String).trim() : fallbackRole;
+      return ((by != null && by.isNotEmpty) ? by : null, role);
+    } catch (_) {
+      return (null, fallbackRole);
+    }
+  }
+
+  /// Cancels active transfer immediately and broadcasts attribution to the remote peer.
+  void cancel({String? cancelledBy}) {
     if (_cancelled) {
       _forceCancel?.call();
       return;
     }
     _cancelled = true;
     _paused = false;
+    final actor = (cancelledBy != null && cancelledBy.trim().isNotEmpty)
+        ? cancelledBy.trim()
+        : (_localName ?? 'Remote peer');
+    final role = _localRole ?? 'device';
+    _cancelledBy = actor;
     _cleanupTimers();
     final send = _controlSender;
     if (send != null) {
-      unawaited(
-        send(FrameType.cancel)
-            .timeout(const Duration(milliseconds: 300))
-            .catchError((Object _) {}),
+      final payload = Uint8List.fromList(
+        utf8.encode(jsonEncode({'by': actor, 'role': role})),
       );
+      _pendingCancelFlush = send(FrameType.cancel, payload)
+          .timeout(const Duration(milliseconds: 450))
+          .catchError((Object _) {});
+      unawaited(_pendingCancelFlush);
     }
     // Unblock all pending completers synchronously so cancel can never hang.
     _forceCancel?.call();
@@ -123,6 +167,7 @@ class MultiPathEngine {
     bool streamHash = true,
     bool waitForApproval = false,
     String? senderName,
+    String? localName,
     double? estimatedMaxMbps,
     int? overrideChunkSize,
   }) async {
@@ -131,6 +176,15 @@ class MultiPathEngine {
     }
     _cancelled = false;
     _paused = false;
+    _pendingCancelFlush = null;
+    _localName = localName ?? senderName ?? 'Sender';
+    _localRole = 'sender';
+    _cancelledBy = null;
+    String? remoteCancelledBy;
+    String? remoteCancelledRole;
+    var stageIndex = 0;
+    var stageTitle = 'Connecting & securing…';
+    var stageDetail = 'Opening parallel streams & X25519 key exchange';
     var sessionCrypto = crypto;
     _activePin = sessionCrypto?.pairingPin;
     SimpleKeyPair? localKeyPair;
@@ -141,12 +195,22 @@ class MultiPathEngine {
       localKeyPair = await TransferCrypto.generateKeyPair();
     }
 
+    final displayFileName = file.uri.pathSegments.isNotEmpty
+        ? file.uri.pathSegments.last
+        : file.path.split(Platform.pathSeparator).last;
+    final fileLenHint = await file.length();
+    stageIndex = 1;
+    stageTitle = 'Chunking & preparing file…';
+    stageDetail =
+        'Splitting into ~${((fileLenHint + ((overrideChunkSize ?? 1024 * 1024) - 1)) ~/ (overrideChunkSize ?? 1024 * 1024))} chunks · Next: Peer handshake';
     onSnapshot?.call(
       TransferSnapshot(
         state: TransferState.preparing,
-        fileName: file.uri.pathSegments.isNotEmpty
-            ? file.uri.pathSegments.last
-            : file.path.split(Platform.pathSeparator).last,
+        fileName: displayFileName,
+        totalBytes: fileLenHint,
+        stageIndex: stageIndex,
+        stageTitle: stageTitle,
+        stageDetail: stageDetail,
       ),
     );
 
@@ -238,7 +302,9 @@ class MultiPathEngine {
           fileName: manifest.fileName,
           totalBytes: manifest.sizeBytes,
           transferredBytes: ackedBytes(),
-          completedChunks: scheduler.completedCount,
+          completedChunks: dpCompleted
+              ? (deltaActiveOnSender ? manifest.totalChunks : dpCompletedChunks)
+              : (dpSendHandle != 0 ? dpCompletedChunks : scheduler.completedCount),
           totalChunks: manifest.totalChunks,
           aggregateSpeedBps: currentSendBps(),
           hedgedChunks: dpHedges + scheduler.hedgedCount,
@@ -246,6 +312,12 @@ class MultiPathEngine {
           links: scheduler.metrics,
           pairingPin: sessionCrypto?.pairingPin,
           error: error,
+          stageIndex: stageIndex,
+          stageTitle: stageTitle,
+          stageDetail: stageDetail,
+          cancelledBy: state == TransferState.cancelled
+              ? (_cancelled ? _cancelledBy : remoteCancelledBy)
+              : null,
         ),
       );
     }
@@ -308,14 +380,22 @@ class MultiPathEngine {
       await link.sendFrameParts(type: type, nonce: nonce, payload: sealed);
     }
 
-    _controlSender = (type) async {
-      for (final l in _links.values) {
-        if (l.isConnected) {
-          try {
-            await sendEncrypted(l, type, Uint8List(0));
-            break;
-          } catch (_) {}
-        }
+    _controlSender = (type, [payload]) async {
+      final data = payload ?? Uint8List(0);
+      final targets = _links.values.where((l) => l.isConnected).toList();
+      if (type == FrameType.cancel) {
+        await Future.wait(
+          targets.map(
+            (l) => sendEncrypted(l, type, data).catchError((Object _) {}),
+          ),
+        );
+        return;
+      }
+      for (final l in targets) {
+        try {
+          await sendEncrypted(l, type, data);
+          break;
+        } catch (_) {}
       }
     };
     _forceCancel = () {
@@ -325,7 +405,14 @@ class MultiPathEngine {
       if (!approvalCompleter.isCompleted) approvalCompleter.complete(false);
       if (!completeAckCompleter.isCompleted) completeAckCompleter.complete(false);
       if (!completer.isCompleted) completer.complete();
-      emit(TransferState.cancelled, error: 'Transfer cancelled.');
+      emit(
+        TransferState.cancelled,
+        error: _formatCancelMessage(
+          localCancelled: true,
+          cancelledBy: _localName,
+        ),
+        force: true,
+      );
     };
     _onPausedChanged = () {
       if (dpSendHandle != 0) DirectShareFfi.instance.pauseDp(dpSendHandle, _paused);
@@ -553,13 +640,28 @@ class MultiPathEngine {
                 emit(TransferState.transferring);
                 if (dpSendHandle == 0) await pump();
               } else if (frame.type == FrameType.cancel) {
+                final (by, role) = _parseCancelPayload(
+                  plain,
+                  fallbackRole: 'receiver',
+                );
                 peerCancelled = true;
+                remoteCancelledBy = by;
+                remoteCancelledRole = role;
                 if (dpSendHandle != 0) DirectShareFfi.instance.cancelDp(dpSendHandle);
                 if (!dpReadyCompleter.isCompleted) dpReadyCompleter.complete(null);
                 if (!approvalCompleter.isCompleted) {
                   approvalCompleter.complete(false);
                 }
                 if (!completer.isCompleted) completer.complete();
+                emit(
+                  TransferState.cancelled,
+                  error: _formatCancelMessage(
+                    localCancelled: false,
+                    cancelledBy: remoteCancelledBy,
+                    cancelledRole: remoteCancelledRole,
+                  ),
+                  force: true,
+                );
               } else if (frame.type == FrameType.completeAck) {
                 final (_, status) = ChunkCodec.decodeAck(plain);
                 if (!completeAckCompleter.isCompleted) {
@@ -608,6 +710,10 @@ class MultiPathEngine {
 
       // Perform ephemeral X25519 ECDH handshake before sending manifest.
       if (localKeyPair != null) {
+        stageIndex = 0;
+        stageTitle = 'Securing connection…';
+        stageDetail = 'X25519 key exchange & SAS PIN generation';
+        emit(TransferState.preparing, force: true);
         final pubBytes = await TransferCrypto.exportPublicKey(localKeyPair);
         final hello = utf8.encode(
           jsonEncode({
@@ -645,7 +751,10 @@ class MultiPathEngine {
       await sendEncrypted(links.first, FrameType.manifest, manifestBytes);
 
       if (waitForApproval) {
-        emit(TransferState.waitingApproval);
+        stageIndex = 2;
+        stageTitle = 'Waiting for approval…';
+        stageDetail = 'Confirm pairing PIN on the receiver device';
+        emit(TransferState.waitingApproval, force: true);
         final ok = await approvalCompleter.future.timeout(
           const Duration(seconds: 60),
           onTimeout: () => false,
@@ -660,8 +769,20 @@ class MultiPathEngine {
             fileName: manifest.fileName,
             totalBytes: manifest.sizeBytes,
             totalChunks: manifest.totalChunks,
+            pairingPin: sessionCrypto?.pairingPin,
+            stageIndex: 2,
+            stageTitle: (_cancelled || peerCancelled)
+                ? 'Cancelled'
+                : declined
+                ? 'Rejected by receiver'
+                : 'Timed out',
+            cancelledBy: _cancelled ? _cancelledBy : remoteCancelledBy,
             error: (_cancelled || peerCancelled)
-                ? 'Transfer cancelled.'
+                ? _formatCancelMessage(
+                    localCancelled: _cancelled,
+                    cancelledBy: _cancelled ? _localName : remoteCancelledBy,
+                    cancelledRole: remoteCancelledRole,
+                  )
                 : declined
                 ? 'Receiver declined the file transfer.'
                 : 'Receiver did not respond in time.',
@@ -671,7 +792,12 @@ class MultiPathEngine {
         }
       }
 
-      emit(TransferState.transferring);
+      stageIndex = 3;
+      stageTitle = 'Preparing stream…';
+      stageDetail = receivedDeltaSigB64 != null
+          ? 'Comparing FastCDC delta against receiver file…'
+          : '${mediums.join(' + ')} · ${encryptChunks ? 'AES-256-GCM encrypted' : 'Turbo raw'} · ${autoCompress ? 'Auto-compress' : 'Direct stream'}';
+      emit(TransferState.transferring, force: true);
 
       // Fast path: zero-copy multi-threaded Rust TCP/file data plane (when both peers support it).
       final canUseDp =
@@ -688,6 +814,10 @@ class MultiPathEngine {
 
         // If receiver sent a FastCDC signature for an existing same-named file, plan delta first!
         if (receivedDeltaSigB64 != null && DirectShareFfi.instance.hasFastCdcDelta) {
+          stageIndex = 1;
+          stageTitle = 'Planning FastCDC delta…';
+          stageDetail = 'Finding unchanged blocks to skip re-sending';
+          emit(TransferState.preparing, force: true);
           var sentPlan = false;
           try {
             final stamp = DateTime.now().microsecondsSinceEpoch;
@@ -821,6 +951,23 @@ class MultiPathEngine {
               // Receiver dpPort unreachable (e.g. firewall / unforwarded adb reverse) — fall back seamlessly.
               DirectShareFfi.instance.freeDp(dpSendHandle);
               dpSendHandle = 0;
+            } else {
+              stageIndex = 3;
+              stageTitle = deltaActiveOnSender
+                  ? 'Sending delta patch…'
+                  : 'Streaming chunks…';
+              final codecNote = deltaActiveOnSender
+                  ? 'FastCDC + LZ4 patch'
+                  : autoCompress
+                  ? (codecMode == 2
+                        ? 'Deflate slow-link codec'
+                        : codecMode == 1
+                        ? 'LZ4 auto-compress'
+                        : 'Entropy-skipped raw')
+                  : 'Direct raw';
+              stageDetail =
+                  '$codecNote · ${encryptChunks ? 'AES-256-GCM' : 'Turbo'} · ${peerDpVersion >= 3 ? 'XXH3-64' : 'fast-hash'} · ${uniqueHosts.length > 1 ? 'Wi-Fi + USB' : mediums.join(' + ')}';
+              emit(TransferState.transferring, force: true);
             }
           }
         }
@@ -909,6 +1056,14 @@ class MultiPathEngine {
       final sendDoneOk = dpCompleted || scheduler.isComplete;
       var finalAckOk = true;
       if (!_cancelled && !peerCancelled && !declined && sendDoneOk) {
+        stageIndex = 4;
+        stageTitle = deltaActiveOnSender
+            ? 'Receiver applying delta & verifying…'
+            : 'Verifying checksum on receiver…';
+        stageDetail = deltaActiveOnSender
+            ? 'Reconstructing file & checking BLAKE3 digest'
+            : 'Confirming all chunks written intact';
+        emit(TransferState.verifying, force: true);
         for (final l in _links.values) {
           if (l.isConnected) {
             try {
@@ -932,6 +1087,13 @@ class MultiPathEngine {
           : (fatalError != null || !sendDoneOk || !finalAckOk)
           ? TransferState.failed
           : TransferState.completed;
+      final cancelMsg = finalState == TransferState.cancelled
+          ? _formatCancelMessage(
+              localCancelled: _cancelled,
+              cancelledBy: _cancelled ? _localName : remoteCancelledBy,
+              cancelledRole: remoteCancelledRole,
+            )
+          : null;
       final finalSnap = TransferSnapshot(
         state: finalState,
         fileName: manifest.fileName,
@@ -948,13 +1110,35 @@ class MultiPathEngine {
         retriedChunks: dpRetries + scheduler.retriedCount,
         links: scheduler.metrics,
         pairingPin: sessionCrypto?.pairingPin,
+        stageIndex: finalState == TransferState.completed ? 5 : stageIndex,
+        stageTitle: finalState == TransferState.completed
+            ? 'Verified & sent'
+            : finalState == TransferState.cancelled
+            ? cancelMsg
+            : null,
+        stageDetail: finalState == TransferState.completed
+            ? (deltaActiveOnSender
+                  ? 'FastCDC delta patch verified with BLAKE3'
+                  : 'All chunks acknowledged & intact')
+            : null,
+        cancelledBy: finalState == TransferState.cancelled
+            ? (_cancelled ? _cancelledBy : remoteCancelledBy)
+            : null,
         error: fatalError ??
+            cancelMsg ??
             (!finalAckOk ? 'Receiver integrity verification failed.' : null),
       );
       onSnapshot?.call(finalSnap);
       return finalSnap;
     } finally {
+      final flush = _pendingCancelFlush;
+      if (flush != null) {
+        try {
+          await flush.timeout(const Duration(milliseconds: 450));
+        } catch (_) {}
+      }
       _controlSender = null;
+      _pendingCancelFlush = null;
       _forceCancel = null;
       _onPausedChanged = null;
       _cleanupTimers();
@@ -997,6 +1181,7 @@ class MultiPathEngine {
     required List<TransferLink> links,
     TransferCrypto? crypto,
     bool enableEncryption = false,
+    String? localName,
     Future<bool> Function(TransferManifest manifest)? onApprovalRequest,
   }) async {
     if (links.isEmpty) {
@@ -1004,6 +1189,15 @@ class MultiPathEngine {
     }
     _cancelled = false;
     _paused = false;
+    _pendingCancelFlush = null;
+    _localName = localName ?? 'Receiver';
+    _localRole = 'receiver';
+    _cancelledBy = null;
+    String? remoteCancelledBy;
+    String? remoteCancelledRole;
+    var recvStageIndex = 0;
+    String? recvStageTitle = 'Connecting & securing…';
+    String? recvStageDetail = 'Performing X25519 key exchange';
     var sessionCrypto = crypto;
     _activePin = sessionCrypto?.pairingPin;
     await outputDir.create(recursive: true);
@@ -1077,6 +1271,12 @@ class MultiPathEngine {
           pairingPin: sessionCrypto?.pairingPin,
           error: error,
           outputPath: outputFile?.path,
+          stageIndex: recvStageIndex,
+          stageTitle: recvStageTitle,
+          stageDetail: recvStageDetail,
+          cancelledBy: state == TransferState.cancelled
+              ? (_cancelled ? _cancelledBy : remoteCancelledBy)
+              : null,
         ),
       );
     }
@@ -1110,21 +1310,36 @@ class MultiPathEngine {
       await link.sendFrameParts(type: type, nonce: nonce, payload: payload);
     }
 
-    _controlSender = (type) async {
-      for (final l in _links.values) {
-        if (l.isConnected) {
-          try {
-            await sendEncrypted(l, type, Uint8List(0));
-            break;
-          } catch (_) {}
-        }
+    _controlSender = (type, [payload]) async {
+      final data = payload ?? Uint8List(0);
+      final targets = _links.values.where((l) => l.isConnected).toList();
+      if (type == FrameType.cancel) {
+        await Future.wait(
+          targets.map(
+            (l) => sendEncrypted(l, type, data).catchError((Object _) {}),
+          ),
+        );
+        return;
+      }
+      for (final l in targets) {
+        try {
+          await sendEncrypted(l, type, data);
+          break;
+        } catch (_) {}
       }
     };
     _forceCancel = () {
       if (dpRecvHandle != 0) DirectShareFfi.instance.cancelDp(dpRecvHandle);
       if (!manifestReady.isCompleted) manifestReady.complete();
       if (!doneCompleter.isCompleted) doneCompleter.complete();
-      emit(TransferState.cancelled, error: 'Transfer cancelled.');
+      emit(
+        TransferState.cancelled,
+        error: _formatCancelMessage(
+          localCancelled: true,
+          cancelledBy: _localName,
+        ),
+        force: true,
+      );
     };
     _onPausedChanged = () {
       if (dpRecvHandle != 0) DirectShareFfi.instance.pauseDp(dpRecvHandle, _paused);
@@ -1221,13 +1436,28 @@ class MultiPathEngine {
             }
             return;
           } else if (frame.type == FrameType.cancel) {
+            final (by, role) = _parseCancelPayload(
+              plain,
+              fallbackRole: 'sender',
+            );
             peerCancelled = true;
+            remoteCancelledBy = by;
+            remoteCancelledRole = role;
             if (dpRecvHandle != 0) DirectShareFfi.instance.cancelDp(dpRecvHandle);
             if (deltaPlanCompleter != null && !deltaPlanCompleter!.isCompleted) {
               deltaPlanCompleter!.complete(null);
             }
             if (!manifestReady.isCompleted) manifestReady.complete();
             if (!doneCompleter.isCompleted) doneCompleter.complete();
+            emit(
+              TransferState.cancelled,
+              error: _formatCancelMessage(
+                localCancelled: false,
+                cancelledBy: remoteCancelledBy,
+                cancelledRole: remoteCancelledRole,
+              ),
+              force: true,
+            );
             return;
           }
           if (frame.type == FrameType.manifest) {
@@ -1244,7 +1474,10 @@ class MultiPathEngine {
               final restored = await ChunkDiskIO.loadCheckpoint(resumeCheckpoint);
 
               if (onApprovalRequest != null) {
-                emit(TransferState.waitingApproval);
+                recvStageIndex = 2;
+                recvStageTitle = 'Waiting for your approval…';
+                recvStageDetail = 'Review file details & confirm PIN';
+                emit(TransferState.waitingApproval, force: true);
                 final accepted = await onApprovalRequest(incoming);
                 if (_cancelled || peerCancelled) {
                   if (!manifestReady.isCompleted) manifestReady.complete();
@@ -1270,6 +1503,10 @@ class MultiPathEngine {
                   incoming.sizeBytes >= 4 * 1024 * 1024 &&
                   await safeCandidate.exists() &&
                   await safeCandidate.length() >= 1024 * 1024) {
+                recvStageIndex = 1;
+                recvStageTitle = 'Checking existing file for delta…';
+                recvStageDetail = 'Building FastCDC signature to skip unchanged blocks';
+                emit(TransferState.preparing, force: true);
                 final sigFile = File(
                   '${outputDir.path}${Platform.pathSeparator}.vaulty_sig_${DateTime.now().microsecondsSinceEpoch}.vcd1',
                 );
@@ -1438,7 +1675,13 @@ class MultiPathEngine {
                 emit(TransferState.completed);
                 if (!doneCompleter.isCompleted) doneCompleter.complete();
               } else {
-                emit(TransferState.transferring);
+                recvStageIndex = 3;
+                recvStageTitle = deltaActive
+                    ? 'Receiving delta patch…'
+                    : 'Receiving chunks…';
+                recvStageDetail =
+                    '${turboMode ? 'Turbo raw' : 'AES-256-GCM'} · ${peerSupportsDp ? 'Rust Data Plane' : 'Dart streams'}';
+                emit(TransferState.transferring, force: true);
               }
             }
           } else if (frame.type == FrameType.chunk ||
@@ -1655,6 +1898,11 @@ class MultiPathEngine {
 
       if (_cancelled || peerCancelled) {
         await closeRafSafely(flush: true);
+        final cancelMsg = _formatCancelMessage(
+          localCancelled: _cancelled,
+          cancelledBy: _cancelled ? _localName : remoteCancelledBy,
+          cancelledRole: remoteCancelledRole,
+        );
         final snap = TransferSnapshot(
           state: TransferState.cancelled,
           fileName: manifest?.fileName,
@@ -1668,7 +1916,10 @@ class MultiPathEngine {
           completedChunks: bitmask?.completedCount ?? 0,
           totalChunks: manifest?.totalChunks ?? 0,
           pairingPin: sessionCrypto?.pairingPin,
-          error: 'Transfer cancelled.',
+          stageIndex: recvStageIndex,
+          stageTitle: cancelMsg,
+          cancelledBy: _cancelled ? _cancelledBy : remoteCancelledBy,
+          error: cancelMsg,
         );
         onSnapshot?.call(snap);
         return snap;
@@ -1705,6 +1956,11 @@ class MultiPathEngine {
         return snap;
       }
 
+      recvStageIndex = 4;
+      recvStageTitle = deltaActive
+          ? 'Applying delta & verifying BLAKE3…'
+          : 'Reconstructing & verifying…';
+      recvStageDetail = 'Checking received file integrity before saving';
       emit(TransferState.reconstructing, force: true);
       await checkpointTail;
       await closeRafSafely(flush: true);
@@ -1768,11 +2024,23 @@ class MultiPathEngine {
         aggregateSpeedBps: peakBps,
         pairingPin: sessionCrypto?.pairingPin,
         outputPath: outputFile!.path,
+        stageIndex: valid ? 5 : 4,
+        stageTitle: valid ? 'Verified & saved' : 'Verification failed',
+        stageDetail: deltaActive
+            ? 'FastCDC delta applied & BLAKE3 verified'
+            : 'All chunks written & verified',
         error: valid ? null : 'File integrity verification failed.',
       );
       onSnapshot?.call(result);
       return result;
     } finally {
+      final flush = _pendingCancelFlush;
+      if (flush != null) {
+        try {
+          await flush.timeout(const Duration(milliseconds: 450));
+        } catch (_) {}
+      }
+      _pendingCancelFlush = null;
       dpPollTimer?.cancel();
       dpPollTimer = null;
       if (dpRecvHandle != 0) {

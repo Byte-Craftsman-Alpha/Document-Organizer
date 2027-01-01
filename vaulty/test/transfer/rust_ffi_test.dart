@@ -732,4 +732,119 @@ void main() {
       await tmp.delete(recursive: true);
     }
   });
+
+  test('2-way cancel propagates attribution to both sender and receiver', () async {
+    final tmp = await Directory.systemTemp.createTemp('vaulty_cancel_attr_');
+    try {
+      final src = File('${tmp.path}/big.bin');
+      src.writeAsBytesSync(_pseudoRandom(16 * 1024 * 1024));
+      final outDir = Directory('${tmp.path}/out')..createSync();
+
+      // Case 1: Receiver cancels during waitingApproval -> Sender gets receiver's name!
+      {
+        final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        final recvEngine = MultiPathEngine();
+        final sendEngine = MultiPathEngine();
+        final recvDone = Completer<TransferSnapshot>();
+        server.listen((sock) {
+          final link = TcpTransferLink(
+            id: 1,
+            medium: TransferMedium.wifi,
+            socket: sock,
+          );
+          recvEngine
+              .receiveFile(
+                outputDir: outDir,
+                links: [link],
+                enableEncryption: true,
+                localName: 'SM-A217F',
+                onApprovalRequest: (_) async {
+                  await Future<void>.delayed(const Duration(milliseconds: 50));
+                  recvEngine.cancel(cancelledBy: 'SM-A217F');
+                  return false;
+                },
+              )
+              .then(recvDone.complete, onError: recvDone.completeError);
+        });
+        final client = await TcpTransferLink.connect(
+          id: 1,
+          medium: TransferMedium.wifi,
+          host: '127.0.0.1',
+          port: server.port,
+        );
+        final sendSnap = await sendEngine.sendFile(
+          file: src,
+          links: [client],
+          enableEncryption: true,
+          waitForApproval: true,
+          localName: 'Zorin-PC',
+          senderName: 'Zorin-PC',
+        );
+        final recvSnap = await recvDone.future;
+        expect(recvSnap.state, equals(TransferState.cancelled));
+        expect(sendSnap.state, equals(TransferState.cancelled));
+        expect(recvSnap.error, contains('you'));
+        expect(sendSnap.error, contains('SM-A217F'));
+        expect(sendSnap.error, contains('receiver'));
+        await client.close();
+        await server.close();
+      }
+
+      // Case 2: Sender cancels during waitingApproval -> Receiver gets sender's name!
+      {
+        final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        final recvEngine = MultiPathEngine();
+        final sendEngine = MultiPathEngine();
+        final recvDone = Completer<TransferSnapshot>();
+        final waiting = Completer<void>();
+        server.listen((sock) {
+          final link = TcpTransferLink(
+            id: 1,
+            medium: TransferMedium.wifi,
+            socket: sock,
+          );
+          recvEngine
+              .receiveFile(
+                outputDir: outDir,
+                links: [link],
+                enableEncryption: true,
+                localName: 'SM-A217F',
+                onApprovalRequest: (_) async {
+                  if (!waiting.isCompleted) waiting.complete();
+                  await Future<void>.delayed(const Duration(seconds: 3));
+                  return true;
+                },
+              )
+              .then(recvDone.complete, onError: recvDone.completeError);
+        });
+        final client = await TcpTransferLink.connect(
+          id: 1,
+          medium: TransferMedium.wifi,
+          host: '127.0.0.1',
+          port: server.port,
+        );
+        final sendFut = sendEngine.sendFile(
+          file: src,
+          links: [client],
+          enableEncryption: true,
+          waitForApproval: true,
+          localName: 'Zorin-PC',
+          senderName: 'Zorin-PC',
+        );
+        await waiting.future;
+        sendEngine.cancel(cancelledBy: 'Zorin-PC');
+        final sendSnap = await sendFut;
+        final recvSnap = await recvDone.future.timeout(const Duration(seconds: 3));
+        expect(sendSnap.state, equals(TransferState.cancelled));
+        expect(recvSnap.state, equals(TransferState.cancelled));
+        expect(sendSnap.error, contains('you'));
+        expect(recvSnap.error, contains('Zorin-PC'));
+        expect(recvSnap.error, contains('sender'));
+        await client.close();
+        await server.close();
+      }
+    } finally {
+      await tmp.delete(recursive: true);
+    }
+  });
 }

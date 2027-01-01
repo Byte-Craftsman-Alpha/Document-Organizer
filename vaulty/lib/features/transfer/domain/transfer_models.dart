@@ -267,6 +267,10 @@ class TransferSnapshot {
     this.pairingPin,
     this.error,
     this.outputPath,
+    this.stageIndex = 0,
+    this.stageTitle,
+    this.stageDetail,
+    this.cancelledBy,
   });
 
   final TransferState state;
@@ -282,6 +286,11 @@ class TransferSnapshot {
   final String? pairingPin;
   final String? error;
   final String? outputPath;
+  /// 0=Connect, 1=Prepare/Chunk/Delta, 2=Approve, 3=Transfer, 4=Finalize/Verify, 5=Done.
+  final int stageIndex;
+  final String? stageTitle;
+  final String? stageDetail;
+  final String? cancelledBy;
 
   double get progress =>
       totalBytes <= 0 ? 0.0 : (transferredBytes / totalBytes).clamp(0.0, 1.0);
@@ -308,6 +317,10 @@ class TransferSnapshot {
     String? pairingPin,
     String? error,
     String? outputPath,
+    int? stageIndex,
+    String? stageTitle,
+    String? stageDetail,
+    String? cancelledBy,
     bool clearError = false,
   }) => TransferSnapshot(
     state: state ?? this.state,
@@ -323,6 +336,10 @@ class TransferSnapshot {
     pairingPin: pairingPin ?? this.pairingPin,
     error: clearError ? null : (error ?? this.error),
     outputPath: outputPath ?? this.outputPath,
+    stageIndex: stageIndex ?? this.stageIndex,
+    stageTitle: stageTitle ?? this.stageTitle,
+    stageDetail: stageDetail ?? this.stageDetail,
+    cancelledBy: cancelledBy ?? this.cancelledBy,
   );
 }
 
