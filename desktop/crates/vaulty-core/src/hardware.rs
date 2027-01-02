@@ -301,6 +301,18 @@ fn detect_network_phy() -> (String, u32, u32, bool) {
                 }
             }
         }
+        if let Some(out) = run_cmd(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-Command",
+                "Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' -and $_.NdisPhysicalMedium -eq 14 } | Select-Object -First 1 -ExpandProperty Name",
+            ],
+        ) {
+            if !out.trim().is_empty() {
+                eth = true;
+            }
+        }
     }
 
     (std_name, freq, link_mbps, eth)
