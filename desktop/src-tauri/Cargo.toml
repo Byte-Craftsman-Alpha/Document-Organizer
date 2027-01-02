@@ -1,0 +1,26 @@
+[package]
+name = "vaulty-desktop"
+version = "0.5.0"
+edition = "2021"
+license = "MIT"
+description = "Vaulty Desktop (Rust + Tauri 2.0)"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+vaulty-core = { path = "../crates/vaulty-core" }
+open = "5"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,6 @@
+node_modules/
+src-tauri/target/
+crates/vaulty-core/target/
+src-tauri/gen/
+*.AppImage
+*.sh.tmp

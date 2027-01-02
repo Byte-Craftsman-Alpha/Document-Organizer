@@ -1,0 +1,16 @@
+{
+  "name": "vaulty-desktop",
+  "private": true,
+  "version": "0.5.0",
+  "description": "Vaulty Desktop — Rust + Tauri 2.0 Private Document Vault & Multi-Path USB+LAN Direct Share",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "build:linux": "tauri build --bundles appimage",
+    "build:windows": "tauri build --bundles nsis"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.2.0"
+  }
+}

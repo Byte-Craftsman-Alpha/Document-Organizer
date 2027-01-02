@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Sign in to Vaulty with Google</title>
+  <link rel="stylesheet" href="styles.css" />
+  <style>
+    body { overflow: auto; display: grid; place-items: center; min-height: 100vh; padding: 20px; background: var(--bg); }
+    .oauth-shell {
+      width: min(432px, 100%);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 22px;
+      padding: 28px 26px;
+      box-shadow: var(--shadow-high);
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .oauth-header { display: flex; align-items: center; gap: 12px; }
+    .oauth-badge {
+      width: 46px; height: 46px; border-radius: 13px; background: var(--container);
+      display: grid; place-items: center; flex-shrink: 0;
+    }
+    .oauth-badge img { width: 28px; height: 28px; border-radius: 6px; }
+    .oauth-steps { display: flex; flex-direction: column; gap: 8px; background: var(--variant); border-radius: 12px; padding: 12px 14px; font-size: 12.5px; }
+    .oauth-step { display: flex; align-items: center; gap: 9px; color: var(--muted); }
+    .oauth-step .dot { width: 18px; height: 18px; border-radius: 50%; background: var(--line); display: grid; place-items: center; font-size: 10px; font-weight: 700; flex-shrink: 0; color: var(--muted); }
+    .oauth-step.active { color: var(--ink); font-weight: 600; }
+    .oauth-step.active .dot { background: var(--primary); color: var(--on-primary); }
+    .oauth-step.done { color: var(--ink); }
+    .oauth-step.done .dot { background: var(--mint); color: var(--status-ink); }
+    details summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--muted); user-select: none; }
+    .oauth-link-box { font-size: 11px; word-break: break-all; background: var(--variant); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="oauth-shell">
+    <div class="oauth-header">
+      <div class="oauth-badge"><img src="vendor/vaulty_icon.svg" alt="Vaulty" /></div>
+      <div>
+        <div style="font-size:19px;font-weight:700;letter-spacing:-0.015em">Connect Google Drive</div>
+        <div style="font-size:12.5px;color:var(--muted)">PKCE loopback sign-in · Private appDataFolder</div>
+      </div>
+    </div>
+
+    <p style="margin:0;font-size:13px;color:var(--muted);line-height:1.5">
+      Vaulty uses your own hidden Google Drive <code>appDataFolder</code>. Nothing is sent to third-party servers.
+      Google requires system-browser approval for security, while this window tracks every step live.
+    </p>
+
+    <div class="oauth-steps">
+      <div class="oauth-step active" id="st-1"><span class="dot">1</span><span>Open Google approval in your browser</span></div>
+      <div class="oauth-step" id="st-2"><span class="dot">2</span><span>Verify PKCE token locally on 127.0.0.1</span></div>
+      <div class="oauth-step" id="st-3"><span class="dot">3</span><span>Confirm Drive owner &amp; unlock vault</span></div>
+    </div>
+
+    <details id="clientCfg">
+      <summary>OAuth Desktop Client settings</summary>
+      <div style="display:flex;flex-direction:column;gap:10px;margin-top:10px">
+        <div>
+          <label class="field-label" for="clientId">Google Desktop OAuth Client ID</label>
+          <input id="clientId" class="input" placeholder="123456-abc.apps.googleusercontent.com" />
+        </div>
+        <div>
+          <label class="field-label" for="clientSecret">Client Secret (optional, Desktop clients)</label>
+          <input id="clientSecret" class="input" type="password" placeholder="Leave blank if PKCE-only" />
+        </div>
+        <div style="font-size:11.5px;color:var(--muted)">
+          Tip: Create a <b>Desktop app</b> OAuth client in Google Cloud Console with Drive API enabled to sign in smoothly on Windows &amp; Linux.
+        </div>
+      </div>
+    </details>
+
+    <div id="statusBox" class="banner hidden"></div>
+    <div id="manualLink" class="oauth-link-box hidden"></div>
+
+    <div style="display:flex;flex-direction:column;gap:8px;margin-top:4px">
+      <button id="btnGoogle" class="btn btn-primary" style="width:100%;min-height:44px">
+        <span id="gIcon" style="width:18px;height:18px;display:inline-flex"></span>
+        <span>Continue with Google</span>
+      </button>
+      <button id="btnCancel" class="btn btn-secondary hidden" style="width:100%">Cancel waiting</button>
+      <button id="btnLocal" class="btn btn-ghost" style="width:100%">Use Private Local Vault instead (Offline)</button>
+    </div>
+  </div>
+
+  <script src="icons.js"></script>
+  <script>
+    const { invoke } = window.__TAURI__.core;
+    const { listen } = window.__TAURI__.event;
+    document.getElementById("gIcon").innerHTML = window.Icons.google;
+
+    const btnGoogle = document.getElementById("btnGoogle");
+    const btnCancel = document.getElementById("btnCancel");
+    const btnLocal = document.getElementById("btnLocal");
+    const statusBox = document.getElementById("statusBox");
+    const manualLink = document.getElementById("manualLink");
+    const clientIdEl = document.getElementById("clientId");
+    const clientSecretEl = document.getElementById("clientSecret");
+
+    function showStatus(msg, tone = "") {
+      statusBox.textContent = msg;
+      statusBox.className = "banner" + (tone ? " " + tone : "");
+    }
+    function setStep(activeIdx) {
+      [1, 2, 3].forEach((i) => {
+        const el = document.getElementById("st-" + i);
+        el.className = "oauth-step" + (i < activeIdx ? " done" : i === activeIdx ? " active" : "");
+      });
+    }
+
+    (async () => {
+      try {
+        const prefs = await invoke("get_preferences");
+        if (prefs.theme === "dark" || (prefs.theme === "system" && matchMedia("(prefers-color-scheme: dark)").matches)) {
+          document.documentElement.setAttribute("data-theme", "dark");
+        }
+        clientIdEl.value = prefs.googleClientId || "";
+        clientSecretEl.value = prefs.googleClientSecret || "";
+      } catch (_) {}
+    })();
+
+    listen("oauth-status", (evt) => {
+      const s = evt.payload || {};
+      showStatus(s.message || "", s.stage === "error" ? "danger" : s.stage === "done" ? "healthy" : "");
+      if (s.stage === "waiting_browser") {
+        setStep(1);
+        if (s.authUrl) {
+          manualLink.classList.remove("hidden");
+          manualLink.textContent = s.authUrl;
+        }
+      } else if (s.stage === "exchanging") {
+        setStep(2);
+        manualLink.classList.add("hidden");
+      } else if (s.stage === "verifying") {
+        setStep(3);
+      } else if (s.stage === "done") {
+        setStep(4);
+      }
+    });
+
+    btnGoogle.addEventListener("click", async () => {
+      const clientId = clientIdEl.value.trim();
+      const clientSecret = clientSecretEl.value.trim();
+      if (!clientId.endsWith(".apps.googleusercontent.com")) {
+        document.getElementById("clientCfg").open = true;
+        showStatus("Enter a valid Google Desktop OAuth Client ID ending in .apps.googleusercontent.com.", "warning");
+        return;
+      }
+      btnGoogle.disabled = true;
+      btnCancel.classList.remove("hidden");
+      showStatus("Starting secure local PKCE listener…");
+      try {
+        await invoke("start_google_oauth", { clientId, clientSecret });
+      } catch (e) {
+        showStatus(String(e), "danger");
+        btnGoogle.disabled = false;
+        btnCancel.classList.add("hidden");
+      }
+    });
+
+    btnCancel.addEventListener("click", async () => {
+      await invoke("cancel_google_oauth");
+      btnGoogle.disabled = false;
+      btnCancel.classList.add("hidden");
+      showStatus("Sign-in cancelled.");
+    });
+
+    btnLocal.addEventListener("click", async () => {
+      await invoke("open_local_vault");
+      window.close();
+    });
+  </script>
+</body>
+</html>

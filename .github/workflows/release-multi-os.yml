@@ -39,7 +39,6 @@ jobs:
           cargo test --manifest-path direct_share_core/Cargo.toml
           cargo test --manifest-path vaulty/rust_chunker/Cargo.toml
           NDK_DIR=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n1)
-          echo "Using Android NDK: $NDK_DIR"
           TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
           export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
@@ -50,7 +49,6 @@ jobs:
           mkdir -p vaulty/android/app/src/main/jniLibs/arm64-v8a
           cp direct_share_core/target/aarch64-linux-android/release/libdirect_share_core.so vaulty/android/app/src/main/jniLibs/arm64-v8a/
           cp vaulty/rust_chunker/target/aarch64-linux-android/release/libvaulty_rust_chunker.so vaulty/android/app/src/main/jniLibs/arm64-v8a/
-          ls -lh vaulty/android/app/src/main/jniLibs/arm64-v8a/
       - name: Install Dependencies
         working-directory: vaulty
         run: flutter pub get
@@ -77,149 +75,89 @@ jobs:
           path: out/android/*
 
   linux:
-    name: Build Linux (Full Vaulty Flutter GUI + Rust FFI + AppImage)
+    name: Build Linux (Rust + Tauri 2.0 AppImage & .sh)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: subosito/flutter-action@v2
+      - uses: actions/setup-node@v4
         with:
-          channel: 'stable'
-          flutter-version: '3.44.1'
-          cache: true
-      - name: Build Rust Background Libraries (.so)
-        run: |
-          cargo test --manifest-path direct_share_core/Cargo.toml
-          cargo build --release --manifest-path direct_share_core/Cargo.toml -p direct_share_core
-          cargo test --manifest-path vaulty/rust_chunker/Cargo.toml
-          cargo build --release --manifest-path vaulty/rust_chunker/Cargo.toml
-          mkdir -p vaulty/native/linux
-          cp direct_share_core/target/release/libdirect_share_core.so vaulty/native/linux/
-          cp vaulty/rust_chunker/target/release/libvaulty_rust_chunker.so vaulty/native/linux/
-      - name: Install Linux Desktop Build Dependencies
+          node-version: '20'
+      - name: Install Tauri 2.0 Linux Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libsecret-1-dev libjsoncpp-dev file
-      - name: Enable Linux Desktop & Install Dependencies
-        working-directory: vaulty
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libxdo-dev \
+            patchelf \
+            file \
+            fuse
+      - name: Test Shared Rust Engines & Desktop Core
         run: |
-          flutter config --enable-linux-desktop
-          flutter create --platforms=linux .
-          rm -f test/widget_test.dart
-          flutter pub get
-      - name: Test Full App & Rust FFI Parity
-        working-directory: vaulty
-        run: flutter test test/transfer/
-      - name: Build Standalone Linux GUI App (Full VaultyApp)
-        working-directory: vaulty
+          cargo test --manifest-path direct_share_core/Cargo.toml
+          cargo test --manifest-path vaulty/rust_chunker/Cargo.toml
+          cargo test --manifest-path desktop/crates/vaulty-core/Cargo.toml
+      - name: Install Tauri CLI & Build Standalone AppImage
+        working-directory: desktop
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
         run: |
-          sed -i -E 's/operator ""[[:space:]]+(_json)/operator""\1/g' linux/flutter/ephemeral/.plugin_symlinks/flutter_secure_storage_linux/linux/include/json.hpp
-          flutter build linux --release -t lib/main_desktop.dart
-          cp native/linux/*.so build/linux/x64/release/bundle/lib/
-      - name: Package Single-File AppImage
+          npm install
+          npx tauri build --bundles appimage
+      - name: Stage Single-File Linux AppImage & Standalone .sh
         run: |
-          mkdir -p out/linux AppDir/usr/bin AppDir/usr/share/icons/hicolor/256x256/apps
-          cp -r vaulty/build/linux/x64/release/bundle/* AppDir/usr/bin/
-          cp docs/assets/vaulty_icon.png AppDir/vaulty.png
-          cp docs/assets/vaulty_icon.png AppDir/usr/share/icons/hicolor/256x256/apps/vaulty.png
-          cat << 'EOF' > AppDir/vaulty.desktop
-          [Desktop Entry]
-          Type=Application
-          Name=Vaulty Desktop
-          Comment=Multi-Path Direct File Share & Personal Document Vault
-          Exec=vaulty
-          Icon=vaulty
-          Categories=Utility;Network;
-          Terminal=false
-          EOF
-          cat << 'EOF' > AppDir/AppRun
-          #!/bin/sh
-          HERE="$(dirname "$(readlink -f "$0")")"
-          export LD_LIBRARY_PATH="$HERE/usr/bin/lib:$LD_LIBRARY_PATH"
-          exec "$HERE/usr/bin/vaulty" "$@"
-          EOF
-          chmod +x AppDir/AppRun
-          curl -fsSL -o appimagetool.AppImage "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
-          chmod +x appimagetool.AppImage
-          ARCH=x86_64 ./appimagetool.AppImage --appimage-extract-and-run AppDir out/linux/Vaulty-Desktop-linux-x64.AppImage
+          mkdir -p out/linux
+          APPIMG=$(find desktop/src-tauri/target/release/bundle/appimage -name '*.AppImage' | head -n1)
+          test -n "$APPIMG"
+          cp "$APPIMG" out/linux/Vaulty-Desktop-linux-x64.AppImage
           chmod +x out/linux/Vaulty-Desktop-linux-x64.AppImage
-          # Also include standalone CLI receiver binary
-          cd vaulty && dart compile exe tool/vaulty_receiver.dart -o ../out/linux/vaulty-receiver-linux-x64
-          cd ../out/linux
+          bash desktop/scripts/build_portable.sh out/linux/Vaulty-Desktop-linux-x64.AppImage out/linux/Vaulty-Desktop-linux-x64.sh
+          cd out/linux
           sha256sum Vaulty-Desktop-linux-x64.AppImage > Vaulty-Desktop-linux-x64.AppImage.sha256
-          sha256sum vaulty-receiver-linux-x64 > vaulty-receiver-linux-x64.sha256
+          sha256sum Vaulty-Desktop-linux-x64.sh > Vaulty-Desktop-linux-x64.sh.sha256
+          ls -lh
       - uses: actions/upload-artifact@v4
         with:
           name: vaulty-linux
           path: out/linux/*
 
   windows:
-    name: Build Windows (Full Vaulty Flutter GUI + Rust FFI + Setup EXE)
+    name: Build Windows (Rust + Tauri 2.0 Portable EXE & Setup EXE)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: subosito/flutter-action@v2
+      - uses: actions/setup-node@v4
         with:
-          channel: 'stable'
-          flutter-version: '3.44.1'
-          cache: true
-      - name: Build Rust Background Libraries (.dll)
+          node-version: '20'
+      - name: Test Shared Rust Engines & Desktop Core
         shell: bash
         run: |
           cargo test --manifest-path direct_share_core/Cargo.toml
-          cargo build --release --manifest-path direct_share_core/Cargo.toml -p direct_share_core
           cargo test --manifest-path vaulty/rust_chunker/Cargo.toml
-          cargo build --release --manifest-path vaulty/rust_chunker/Cargo.toml
-          mkdir -p vaulty/native/windows
-          cp direct_share_core/target/release/direct_share_core.dll vaulty/native/windows/
-          cp vaulty/rust_chunker/target/release/vaulty_rust_chunker.dll vaulty/native/windows/
-      - name: Enable Windows Desktop & Install Dependencies
-        working-directory: vaulty
+          cargo test --manifest-path desktop/crates/vaulty-core/Cargo.toml
+      - name: Install Tauri CLI & Build Windows Executable + NSIS Setup
+        working-directory: desktop
         shell: bash
         run: |
-          flutter config --enable-windows-desktop
-          cp -r desktop_templates/windows ./windows
-          flutter pub get
-      - name: Build Standalone Windows GUI App (Full VaultyApp)
-        working-directory: vaulty
-        shell: bash
-        run: |
-          sed -i '1a add_compile_definitions(_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)' windows/CMakeLists.txt
-          flutter build windows --release -t lib/main_desktop.dart
-          cp native/windows/*.dll build/windows/x64/runner/Release/
-      - name: Package Single-File Windows Installer EXE (Inno Setup)
+          npm install
+          npx tauri build --bundles nsis
+      - name: Stage Single-File Portable EXE & Setup EXE
         shell: bash
         run: |
           mkdir -p out/windows
-          cat << 'EOF' > vaulty_setup.iss
-          [Setup]
-          AppName=Vaulty Desktop
-          AppVersion=0.4.0
-          DefaultDirName={autopf}\Vaulty Desktop
-          DefaultGroupName=Vaulty Desktop
-          OutputDir=out\windows
-          OutputBaseFilename=Vaulty-Desktop-windows-x64-Setup
-          Compression=lzma2/max
-          SolidCompression=yes
-          PrivilegesRequired=lowest
-
-          [Files]
-          Source: "vaulty\build\windows\x64\runner\Release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-
-          [Icons]
-          Name: "{group}\Vaulty Desktop"; Filename: "{app}\vaulty.exe"
-          Name: "{autodesktop}\Vaulty Desktop"; Filename: "{app}\vaulty.exe"
-
-          [Run]
-          Filename: "{app}\vaulty.exe"; Description: "Launch Vaulty Desktop"; Flags: nowait postinstall skipifsilent
-          EOF
-          "C:/Program Files (x86)/Inno Setup 6/ISCC.exe" vaulty_setup.iss
-          # Also include standalone CLI receiver binary
-          cd vaulty && dart compile exe tool/vaulty_receiver.dart -o ../out/windows/vaulty-receiver-windows-x64.exe
-          cd ../out/windows
+          cp desktop/src-tauri/target/release/vaulty-desktop.exe out/windows/Vaulty-Desktop-windows-x64-portable.exe
+          SETUP=$(find desktop/src-tauri/target/release/bundle/nsis -name '*-setup.exe' | head -n1)
+          test -n "$SETUP"
+          cp "$SETUP" out/windows/Vaulty-Desktop-windows-x64-Setup.exe
+          cd out/windows
+          sha256sum Vaulty-Desktop-windows-x64-portable.exe > Vaulty-Desktop-windows-x64-portable.exe.sha256
           sha256sum Vaulty-Desktop-windows-x64-Setup.exe > Vaulty-Desktop-windows-x64-Setup.exe.sha256
-          sha256sum vaulty-receiver-windows-x64.exe > vaulty-receiver-windows-x64.exe.sha256
+          ls -lh
       - uses: actions/upload-artifact@v4
         with:
           name: vaulty-windows
@@ -245,19 +183,18 @@ jobs:
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name == 'main' && format('v0.4.0-desktop.{0}', github.run_number) || github.ref_name }}
-          name: Vaulty Multi-OS Desktop & Android (${{ github.ref_name }})
+          tag_name: ${{ github.ref_name == 'main' && format('v0.5.0-desktop.{0}', github.run_number) || github.ref_name }}
+          name: Vaulty v0.5.0 Desktop (Rust + Tauri 2.0) & Android (${{ github.ref_name }})
           body: |
-            ## Vaulty Multi-OS Release (Android + Linux GUI + Windows GUI)
+            ## Vaulty v0.5.0 Multi-OS Release (Android + Rust/Tauri 2.0 Linux & Windows)
 
-            All standalone apps bundle every required runtime & library — **no IDE, compiler, or SDK installation required**:
-            - **`Vaulty-android-arm64.apk`** — R8-shrunk, obfuscated Android release APK (`apksigner` verified)
-            - **`Vaulty-Desktop-linux-x64.AppImage`** — Single-file portable Linux GUI app (`chmod +x` and run!)
-            - **`Vaulty-Desktop-windows-x64-Setup.exe`** — Single-file Windows GUI installer
-            - **`vaulty-receiver-linux-x64`** / **`vaulty-receiver-windows-x64.exe`** — Lightweight headless CLI receivers
+            Desktop apps are rebuilt from scratch in **Rust + Tauri 2.0** (`desktop/`), statically embedding **Rust Data Plane v3.1** (`AES-NI`/`AVX2`/`SHA-NI`, `FastCDC` delta sync, `LZ4`/`Deflate`, `XXH3-64`, `BLAKE3`, `X25519` + `AES-256-GCM`) with the exact Vaulty Android design system:
+            - **`Vaulty-Desktop-windows-x64-portable.exe`** — Single-file standalone Windows executable (zero install!)
+            - **`Vaulty-Desktop-windows-x64-Setup.exe`** — Single-file Windows NSIS installer
+            - **`Vaulty-Desktop-linux-x64.AppImage`** — Single-file portable Linux AppImage (`chmod +x` and run!)
+            - **`Vaulty-Desktop-linux-x64.sh`** — Single-file self-extracting Linux launcher
+            - **`Vaulty-android-arm64.apk`** — R8-shrunk Android release APK (`apksigner` verified)
             - **`Vaulty-source.zip`** — Complete source archive
-
-            See [`docs/USAGE_AND_SHARING_GUIDE.md`](docs/USAGE_AND_SHARING_GUIDE.md) for step-by-step usage and maximum-speed multi-channel sharing.
           files: dist/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
