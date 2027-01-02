@@ -18,11 +18,9 @@ class DriveAccountVerifier {
             }),
             headers: {'Authorization': 'Bearer $token'},
           )
-          .timeout(const Duration(seconds: 30));
+          .timeout(const Duration(seconds: 6));
     } catch (_) {
-      throw const VaultFailure(
-        'Couldn’t verify the connected Drive account. Check your connection and try again.',
-      );
+      throw const DriveOfflineFailure();
     }
     if (response.statusCode != 200) {
       final body = response.body.toLowerCase();

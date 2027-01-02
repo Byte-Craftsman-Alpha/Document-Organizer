@@ -709,15 +709,40 @@ class DriveSearchRepository implements SearchRepository {
   }
 
   @override
-  Future<List<SavedSearch>> saved() async =>
-      (await store.api.list(kind: 'saved-search')).map((f) {
+  Future<List<SavedSearch>> saved() async {
+    store.scope();
+    try {
+      final list = (await store.api.list(kind: 'saved-search')).map((f) {
         final j = DriveStore.description(f);
-        return SavedSearch(
-          j['name'],
-          j['query'],
-          DriveCodec.readFilter(j['filter'] as Json),
-        );
+        return j;
       }).toList();
+      await store.cache.putJson(store.api.identity.owner!, 'saved-searches', list);
+      return list
+          .map(
+            (j) => SavedSearch(
+              j['name'],
+              j['query'],
+              DriveCodec.readFilter(j['filter'] as Json),
+            ),
+          )
+          .toList();
+    } on DriveOfflineFailure {
+      final cached =
+          (await store.cache.json(store.api.identity.owner!, 'saved-searches')
+              as List?) ??
+          const [];
+      return cached
+          .cast<Json>()
+          .map(
+            (j) => SavedSearch(
+              j['name'],
+              j['query'],
+              DriveCodec.readFilter(j['filter'] as Json),
+            ),
+          )
+          .toList();
+    }
+  }
   @override
   Future<void> save(SavedSearch search) => store.api.guard(() => _save(search));
   Future<void> _save(SavedSearch search) async {

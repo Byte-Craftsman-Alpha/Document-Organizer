@@ -47,6 +47,11 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
   PairingToken? _activePairingToken;
   LocalApInfo? _apInfo;
   bool _apStarting = false;
+  bool _qrMorphing = false;
+  bool _allowLanFallback = false;
+  bool _pickingFile = false;
+  String? _pickStatus;
+  double? _pickProgress;
   bool _apSuspendedInBackground = false;
   bool _appInBackground = false;
   bool _stopAfterActiveTransfer = false;
@@ -60,7 +65,19 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
   (String host, int port)? _lastTarget;
   List<TransferHistoryEntry> _history = const [];
 
-  bool get _apReady => !Platform.isAndroid || !_apStarting;
+  bool get _apReady =>
+      !_qrMorphing &&
+      (!Platform.isAndroid ||
+          _allowLanFallback ||
+          (_apInfo?.active == true && !_apStarting));
+
+  bool get _apFailed =>
+      Platform.isAndroid &&
+      !_apStarting &&
+      !_qrMorphing &&
+      !_allowLanFallback &&
+      _apInfo != null &&
+      !_apInfo!.active;
 
   @override
   void initState() {
@@ -347,6 +364,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
     setState(() {
       _mode = _ShareMode.receive;
       _stopAfterActiveTransfer = false;
+      _allowLanFallback = false;
+      _qrMorphing = false;
     });
     if (!receiving) {
       await _startReceiving();
@@ -381,41 +400,88 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
     }
     if (_mode == _ShareMode.send) {
       _disposeScanner();
-      setState(() => _mode = _ShareMode.landing);
+      setState(() {
+        _mode = _ShareMode.landing;
+        _pickingFile = false;
+        _pickStatus = null;
+        _pickProgress = null;
+      });
     }
   }
 
   Future<void> _startTempAp({bool force = false}) async {
     if (_apStarting && !force) return;
-    setState(() => _apStarting = true);
+    setState(() {
+      _apStarting = true;
+      _allowLanFallback = false;
+      _qrMorphing = false;
+    });
     final info = await LocalApBridge.startTemporaryAp();
+    if (!mounted) return;
+    // Keep _apStarting = true while waiting for the AP IP and refreshing the QR token
+    // so the QR sharpens ONCE with the final AP credentials and never mutates afterward.
+    if (info.active && receiving) {
+      _apInfo = info;
+      await Future<void>.delayed(const Duration(milliseconds: 450));
+      if (!mounted) return;
+      if (receiving) {
+        await _refreshPairingToken();
+      }
+    }
     if (!mounted) return;
     setState(() {
       _apInfo = info;
       _apStarting = false;
     });
-    // Regenerate QR token with AP credentials & live AP interface IP.
-    if (receiving) {
-      await Future<void>.delayed(const Duration(milliseconds: 450));
-      if (mounted && receiving) {
-        await _refreshPairingToken();
-      }
+  }
+
+  Future<void> _regenerateQrWithMorph() async {
+    if (_qrMorphing) return;
+    final reduced = mounted && MediaQuery.disableAnimationsOf(context);
+    setState(() => _qrMorphing = true);
+    if (!reduced) {
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+    }
+    if (!mounted) return;
+    await _refreshPairingToken(forceLan: _allowLanFallback);
+    if (!mounted) return;
+    if (!reduced) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    if (mounted) {
+      setState(() => _qrMorphing = false);
     }
   }
 
-  Future<void> _refreshPairingToken() async {
-    final apHost = _apInfo?.active == true ? _apInfo?.host : null;
+  Future<void> _enableLanFallback() async {
+    if (_qrMorphing) return;
+    final reduced = mounted && MediaQuery.disableAnimationsOf(context);
+    setState(() => _qrMorphing = true);
+    await _refreshPairingToken(forceLan: true);
+    if (!mounted) return;
+    if (!reduced) {
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+    }
+    if (mounted) {
+      setState(() {
+        _allowLanFallback = true;
+        _qrMorphing = false;
+      });
+    }
+  }
+
+  Future<void> _refreshPairingToken({bool forceLan = false}) async {
+    final useAp = !forceLan && _apInfo?.active == true;
+    final apHost = useAp ? _apInfo?.host : null;
     final primaryHost = (apHost != null && apHost.isNotEmpty)
         ? apHost
-        : await UsbTransportHelper.detectPreferredHost(
-            preferAp: _apInfo?.active == true,
-          );
+        : await UsbTransportHelper.detectPreferredHost(preferAp: useAp);
     final token = PairingToken.create(
       host: primaryHost,
       port: LanDiscovery.defaultTransferPort,
       deviceName: _localDeviceName(),
-      apSsid: _apInfo?.active == true ? _apInfo?.ssid : null,
-      apPassword: _apInfo?.active == true ? _apInfo?.password : null,
+      apSsid: useAp ? _apInfo?.ssid : null,
+      apPassword: useAp ? _apInfo?.password : null,
     );
     if (mounted) {
       setState(() => _activePairingToken = token);
@@ -653,11 +719,83 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
   }
 
   Future<void> _sendFileTo(String host, int port) async {
-    final picked = await FilePicker.platform.pickFiles();
-    if (picked == null || picked.files.single.path == null) return;
-    final file = File(picked.files.single.path!);
-    final fileName = picked.files.single.name;
-    final fileSize = await file.length();
+    if (_pickingFile) return;
+    setState(() {
+      _pickingFile = true;
+      _pickStatus = 'Opening file picker…';
+      _pickProgress = null;
+    });
+    String? pickedPath;
+    String? pickedName;
+    int pickedSize = 0;
+    try {
+      if (Platform.isAndroid) {
+        try {
+          final fast = await LocalApBridge.pickFileFast(
+            onProgress: (copied, total, name) {
+              if (!mounted) return;
+              setState(() {
+                _pickStatus =
+                    'Importing $name (${bytesLabel(copied)}${total > 0 ? ' / ${bytesLabel(total)}' : ''})…';
+                _pickProgress = total > 0
+                    ? (copied / total).clamp(0.0, 1.0)
+                    : null;
+              });
+            },
+          );
+          if (fast == null) return;
+          pickedPath = fast.path;
+          pickedName = fast.name;
+          pickedSize = fast.size;
+        } on PlatformException catch (e) {
+          if (e.code == 'UNAVAILABLE') {
+            final picked = await FilePicker.platform.pickFiles();
+            if (picked == null || picked.files.single.path == null) return;
+            pickedPath = picked.files.single.path!;
+            pickedName = picked.files.single.name;
+            pickedSize = picked.files.single.size;
+          } else {
+            if (mounted) {
+              notice(context, e.message ?? 'Could not read selected file.');
+            }
+            return;
+          }
+        }
+      } else {
+        final picked = await FilePicker.platform.pickFiles();
+        if (picked == null || picked.files.single.path == null) return;
+        pickedPath = picked.files.single.path!;
+        pickedName = picked.files.single.name;
+        pickedSize = picked.files.single.size;
+      }
+      if (!mounted) return;
+      final file = File(pickedPath);
+      final fileName = pickedName;
+      final fileSize = pickedSize > 0 ? pickedSize : await file.length();
+      setState(() {
+        _pickingFile = false;
+        _pickStatus = null;
+        _pickProgress = null;
+      });
+      await _startPickedFileTransfer(host, port, file, fileName, fileSize);
+    } finally {
+      if (mounted && _pickingFile) {
+        setState(() {
+          _pickingFile = false;
+          _pickStatus = null;
+          _pickProgress = null;
+        });
+      }
+    }
+  }
+
+  Future<void> _startPickedFileTransfer(
+    String host,
+    int port,
+    File file,
+    String fileName,
+    int fileSize,
+  ) async {
     final config = ref.read(transferConfigProvider);
     final caps = ref.read(localCapabilitiesProvider).valueOrNull;
 
@@ -964,6 +1102,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
     _activePairingToken = null;
     _apInfo = null;
     _apStarting = false;
+    _qrMorphing = false;
+    _allowLanFallback = false;
     await _receiverServer?.close();
     _receiverServer = null;
     ref.read(lanDiscoveryProvider).stopReceivingBeacon();
@@ -1022,15 +1162,17 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
             )
           else if (_mode == _ShareMode.receive)
             AppIconButton(
-              label: 'Refresh QR',
+              label: _apFailed ? 'Retry sharing point' : 'Refresh QR',
               icon: AppIcons.refresh,
-              onPressed: () async {
-                await _refreshPairingToken();
-                if (Platform.isAndroid &&
-                    (_apInfo == null || !_apInfo!.active)) {
-                  await _startTempAp();
-                }
-              },
+              onPressed: (_apStarting || _qrMorphing)
+                  ? null
+                  : () async {
+                      if (_apFailed) {
+                        await _startTempAp(force: true);
+                      } else {
+                        await _regenerateQrWithMorph();
+                      }
+                    },
             )
           else
             AppIconButton(
@@ -1143,7 +1285,13 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                     Row(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        if (!_apReady || !receiving)
+                        if (_apFailed)
+                          Icon(
+                            AppIcons.warning,
+                            size: 14,
+                            color: context.colors.error,
+                          )
+                        else if (!_apReady || !receiving)
                           const SizedBox(
                             width: 12,
                             height: 12,
@@ -1162,8 +1310,14 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                         Text(
                           !receiving
                               ? 'Starting receiver…'
-                              : !_apReady
+                              : _apStarting
                               ? 'Initializing sharing point…'
+                              : _qrMorphing
+                              ? 'Refreshing QR…'
+                              : _apFailed
+                              ? 'Sharing point unavailable'
+                              : _allowLanFallback
+                              ? 'Ready on same Wi-Fi · Port ${LanDiscovery.defaultTransferPort}'
                               : 'Ready to scan · Port ${LanDiscovery.defaultTransferPort}',
                           style: context.type.labelLarge?.copyWith(
                             fontWeight: FontWeight.w600,
@@ -1177,7 +1331,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                         tween: Tween<double>(end: _apReady && receiving ? 0.0 : 1.0),
                         duration: MediaQuery.disableAnimationsOf(context)
                             ? Duration.zero
-                            : const Duration(milliseconds: 600),
+                            : const Duration(milliseconds: 360),
                         curve: Curves.easeOutCubic,
                         builder: (ctx, blurT, child) {
                           final sigma = blurT * 11.0;
@@ -1198,7 +1352,68 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                                   ),
                                 ),
                               ),
-                              if (blurT > 0.02)
+                              if (blurT > 0.02 && _apFailed)
+                                Opacity(
+                                  opacity: blurT.clamp(0.0, 1.0),
+                                  child: Container(
+                                    constraints: const BoxConstraints(maxWidth: 232),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: Space.md,
+                                      vertical: Space.sm + 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: ctx.colors.surface.withValues(alpha: 0.96),
+                                      borderRadius: Corners.card,
+                                      boxShadow: [
+                                        BoxShadow(
+                                          color: Colors.black.withValues(alpha: 0.10),
+                                          blurRadius: 14,
+                                        ),
+                                      ],
+                                    ),
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          AppIcons.warning,
+                                          size: 24,
+                                          color: ctx.colors.error,
+                                        ),
+                                        const SizedBox(height: Space.xs),
+                                        Text(
+                                          'Temporary AP failed',
+                                          style: ctx.type.labelLarge?.copyWith(
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                          textAlign: TextAlign.center,
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          'QR stays locked until ready',
+                                          style: ctx.mutedCaption,
+                                          textAlign: TextAlign.center,
+                                        ),
+                                        const SizedBox(height: Space.xs),
+                                        Wrap(
+                                          spacing: 6,
+                                          runSpacing: 4,
+                                          alignment: WrapAlignment.center,
+                                          children: [
+                                            FilledButton.tonal(
+                                              onPressed: () => _startTempAp(force: true),
+                                              child: const Text('Retry AP'),
+                                            ),
+                                            TextButton(
+                                              onPressed: _enableLanFallback,
+                                              child: const Text('Use same Wi-Fi'),
+                                            ),
+                                          ],
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                )
+                              else if (blurT > 0.02)
                                 IgnorePointer(
                                   child: Opacity(
                                     opacity: blurT.clamp(0.0, 1.0),
@@ -1231,6 +1446,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                                           Text(
                                             !receiving
                                                 ? 'Starting listener…'
+                                                : _qrMorphing
+                                                ? 'Refreshing QR…'
                                                 : 'Creating sharing point…',
                                             style: ctx.type.labelLarge?.copyWith(
                                               fontWeight: FontWeight.w600,
@@ -1281,8 +1498,12 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      '${_activePairingToken!.host}:${_activePairingToken!.port}'
-                      '${_apInfo?.active == true && _apInfo?.ssid != null ? ' · AP: ${_apInfo!.ssid}' : ''}',
+                      _apFailed
+                          ? 'Retry AP or choose Use same Wi-Fi'
+                          : _allowLanFallback
+                          ? '${_activePairingToken!.host}:${_activePairingToken!.port} · Same Wi-Fi'
+                          : '${_activePairingToken!.host}:${_activePairingToken!.port}'
+                                '${_apInfo?.active == true && _apInfo?.ssid != null ? ' · AP: ${_apInfo!.ssid}' : ''}',
                       style: context.mutedCaption,
                       textAlign: TextAlign.center,
                     ),
@@ -1291,7 +1512,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         TextButton.icon(
-                          onPressed: !_apReady
+                          onPressed: !_apReady || !receiving
                               ? null
                               : () {
                                   Clipboard.setData(
@@ -1306,7 +1527,9 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                         ),
                         const SizedBox(width: Space.xs),
                         TextButton.icon(
-                          onPressed: !_apReady ? null : _refreshPairingToken,
+                          onPressed: !_apReady || !receiving
+                              ? null
+                              : _regenerateQrWithMorph,
                           icon: const Icon(AppIcons.refresh, size: 16),
                           label: const Text('New QR'),
                         ),
@@ -1324,9 +1547,47 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                 label: _apConnectedLabel!,
                 subtitle: 'Direct wireless link established',
               ),
+            if (_pickingFile)
+              AppCard(
+                padding: const EdgeInsets.all(Space.md),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                        const SizedBox(width: Space.sm),
+                        Expanded(
+                          child: Text(
+                            _pickStatus ?? 'Preparing selected file…',
+                            style: context.type.bodyMedium?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: Space.sm),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: LinearProgressIndicator(
+                        value: _pickProgress,
+                        minHeight: 6,
+                      ),
+                    ),
+                    const SizedBox(height: Space.xs),
+                    Text(
+                      'Local files open instantly without copying · Next: Connect & encrypt',
+                      style: context.mutedCaption,
+                    ),
+                  ],
+                ),
+              ),
             if (showProgress) _buildProgressCard(context, snap),
-
-            // Single 3-tab card: Nearby | Scan QR (lazy camera) | Manual
             _buildSendConnectCard(context, peers, caps),
           ],
         ],
@@ -1744,10 +2005,11 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                       onPressed: () => LocalApBridge.openSettings(settingsKind),
                       child: const Text('Open settings'),
                     ),
-                    TextButton(
-                      onPressed: _startTempAp,
-                      child: const Text('Retry'),
-                    ),
+                    if (_activePairingToken == null)
+                      TextButton(
+                        onPressed: () => _startTempAp(force: true),
+                        child: const Text('Retry'),
+                      ),
                   ],
                 ),
               ],

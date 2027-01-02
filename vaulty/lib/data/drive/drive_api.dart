@@ -96,7 +96,7 @@ class DriveApi {
           ))().timeout(
             Duration(
               seconds: method == 'GET' && uri.queryParameters['alt'] != 'media'
-                  ? 12
+                  ? 6
                   : 120,
             ),
           );

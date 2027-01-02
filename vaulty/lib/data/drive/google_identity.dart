@@ -112,6 +112,9 @@ class GoogleIdentity implements DriveIdentity {
     }
     try {
       await _verifier.verify(accessToken, email);
+    } on DriveOfflineFailure {
+      // Never revoke a valid cached token when offline / timed out.
+      rethrow;
     } catch (e) {
       await rejectToken(accessToken);
       if (epoch == generation) {
@@ -263,10 +266,28 @@ class GoogleIdentity implements DriveIdentity {
     String? accessToken;
     final user = _user;
     if (user != null) {
-      final grant = await user.authorizationClient.authorizationForScopes(
-        scopes,
-      );
-      accessToken = grant?.accessToken;
+      try {
+        final grant = await user.authorizationClient
+            .authorizationForScopes(scopes)
+            .timeout(const Duration(seconds: 6));
+        accessToken = grant?.accessToken;
+      } catch (e) {
+        final msg = e.toString().toLowerCase();
+        final explicitAuthFail =
+            msg.contains('invalid_grant') ||
+            msg.contains('revoked') ||
+            msg.contains('consent') ||
+            msg.contains('user_recoverable');
+        if (!explicitAuthFail) {
+          throw const DriveOfflineFailure();
+        }
+        _emit(
+          error: 'Drive access is missing or expired. Connect Drive again.',
+        );
+        throw const VaultFailure(
+          'Drive access is missing or expired. Connect Drive again.',
+        );
+      }
     } else if (connection.email != null) {
       try {
         final tokenData = await GoogleSignInPlatform.instance
@@ -279,9 +300,21 @@ class GoogleIdentity implements DriveIdentity {
                   promptIfUnauthorized: false,
                 ),
               ),
-            );
+            )
+            .timeout(const Duration(seconds: 6));
         accessToken = tokenData?.accessToken;
-      } catch (_) {
+      } catch (e) {
+        final msg = e.toString().toLowerCase();
+        final explicitAuthFail =
+            msg.contains('invalid_grant') ||
+            msg.contains('revoked') ||
+            msg.contains('consent') ||
+            msg.contains('user_recoverable');
+        if (!explicitAuthFail) {
+          // Offline / DNS / timeout / Play Services NETWORK_ERROR -> keep session intact
+          // and let DriveStore / repositories serve encrypted local cached data!
+          throw const DriveOfflineFailure();
+        }
         _emit(
           error: 'Drive access is missing or expired. Connect Drive again.',
         );

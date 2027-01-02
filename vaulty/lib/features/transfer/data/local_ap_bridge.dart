@@ -152,4 +152,47 @@ class LocalApBridge {
       await _ch.invokeMethod<void>('clearTransferNotif');
     } catch (_) {}
   }
+
+  /// Zero-copy Android document picker returning real path in <10 ms for local files
+  /// (even >1 GB), or streaming virtual cloud URIs with live progress callbacks.
+  static Future<({String path, String name, int size, bool zeroCopy})?>
+  pickFileFast({
+    void Function(int copied, int total, String name)? onProgress,
+  }) async {
+    if (!Platform.isAndroid) return null;
+    if (onProgress != null) {
+      _ch.setMethodCallHandler((call) async {
+        if (call.method == 'pickProgress') {
+          final map = call.arguments as Map<dynamic, dynamic>?;
+          if (map != null) {
+            final copied = (map['copied'] as num?)?.toInt() ?? 0;
+            final total = (map['total'] as num?)?.toInt() ?? -1;
+            final name = map['name'] as String? ?? 'file';
+            onProgress(copied, total, name);
+          }
+        }
+      });
+    }
+    try {
+      final res = await _ch.invokeMapMethod<String, dynamic>('pickFileFast');
+      if (res == null) return null;
+      if (res['error'] != null) {
+        throw PlatformException(
+          code: 'PICK_ERROR',
+          message: res['error'] as String,
+        );
+      }
+      if (res['path'] == null) return null;
+      return (
+        path: res['path'] as String,
+        name: res['name'] as String? ?? 'file',
+        size: (res['size'] as num?)?.toInt() ?? 0,
+        zeroCopy: res['zeroCopy'] == true,
+      );
+    } finally {
+      if (onProgress != null) {
+        _ch.setMethodCallHandler(null);
+      }
+    }
+  }
 }

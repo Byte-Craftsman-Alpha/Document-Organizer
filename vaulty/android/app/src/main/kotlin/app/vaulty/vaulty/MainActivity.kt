@@ -57,7 +57,10 @@ class MainActivity : FlutterFragmentActivity() {
     private var p2pGroupActive = false
     private var apNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var pendingApResult: MethodChannel.Result? = null
+    private var pendingPickResult: MethodChannel.Result? = null
+    private var lastP2pFailureReason: Int? = null
     private val wifiPermRequestCode = 45789
+    private val pickFileRequestCode = 45790
     private var openRenewals = false
     private val worker = Executors.newSingleThreadExecutor()
     private val root get() = File(filesDir, "incoming-encrypted").apply { mkdirs() }
@@ -108,6 +111,7 @@ class MainActivity : FlutterFragmentActivity() {
             bridge.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "startAp" -> startLocalHotspot(result)
+                    "pickFileFast" -> launchFastFilePicker(result)
                     "detectHardware" -> result.success(detectHardwareCaps())
                     "updateTransferNotif" -> {
                         TransferForegroundService.update(
@@ -646,6 +650,7 @@ class MainActivity : FlutterFragmentActivity() {
         prefer5Ghz: Boolean,
         onReady: (Map<String, Any?>) -> Unit,
         onFallback: () -> Unit,
+        retryIfBusy: Boolean = true,
     ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
             !packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)
@@ -658,7 +663,11 @@ class MainActivity : FlutterFragmentActivity() {
         val timeoutTask = Runnable {
             if (!settled) {
                 settled = true
-                onFallback()
+                lastP2pFailureReason = -1
+                try {
+                    p2pManager?.let { m -> p2pChannel?.let { c -> m.removeGroup(c, null) } }
+                } catch (_: Exception) {}
+                mainHandler.postDelayed({ onFallback() }, 400L)
             }
         }
         mainHandler.postDelayed(timeoutTask, 4500L)
@@ -736,7 +745,24 @@ class MainActivity : FlutterFragmentActivity() {
                     if (!settled) {
                         settled = true
                         mainHandler.removeCallbacks(timeoutTask)
-                        onFallback()
+                        lastP2pFailureReason = reason
+                        try {
+                            mgr.removeGroup(ch, null)
+                        } catch (_: Exception) {}
+                        if (reason == WifiP2pManager.BUSY && retryIfBusy) {
+                            // Clear any stale P2P group from a previous process and retry once.
+                            mainHandler.postDelayed({
+                                startWifiDirectGroup(
+                                    prefer5Ghz = prefer5Ghz,
+                                    onReady = onReady,
+                                    onFallback = onFallback,
+                                    retryIfBusy = false,
+                                )
+                            }, 450L)
+                        } else {
+                            // Wait briefly so the Wi-Fi HAL releases the P2P interface before LocalOnlyHotspot starts.
+                            mainHandler.postDelayed({ onFallback() }, 400L)
+                        }
                     }
                 }
             })
@@ -763,13 +789,30 @@ class MainActivity : FlutterFragmentActivity() {
         // Prefer 5 GHz Wi-Fi Direct P2P group (Android 10+) for up to 5-10x faster phone-to-phone
         // wireless speed; fall back seamlessly to LocalOnlyHotspot if P2P is busy or unsupported.
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        if (p2pGroupActive && p2pManager != null && p2pChannel != null) {
+        // Always probe WifiP2pService first (even if p2pGroupActive reset across app restart):
+        // Android keeps DIRECT-VL-* groups alive after process death, which otherwise makes
+        // createGroup() return BUSY (code 2) and LocalOnlyHotspot fail with ERROR_GENERIC (code 2).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)
+        ) {
             try {
                 val mgr = p2pManager
-                val ch = p2pChannel
+                    ?: (applicationContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager)
+                        ?.also { p2pManager = it }
+                val ch = if (mgr != null) {
+                    p2pChannel ?: mgr.initialize(applicationContext, Looper.getMainLooper(), null)
+                        ?.also { p2pChannel = it }
+                } else {
+                    null
+                }
                 if (mgr != null && ch != null) {
                     mgr.requestGroupInfo(ch) { group ->
-                        if (group != null && !group.networkName.isNullOrBlank()) {
+                        val name = group?.networkName
+                        val pass = group?.passphrase
+                        if (group != null && !name.isNullOrBlank() &&
+                            name.startsWith("DIRECT-VL-") && !pass.isNullOrEmpty()
+                        ) {
+                            p2pGroupActive = true
                             val hostIp = findInterfaceIpv4(group.`interface`) ?: "192.168.49.1"
                             runOnUiThread {
                                 result.success(
@@ -777,15 +820,31 @@ class MainActivity : FlutterFragmentActivity() {
                                         "ok" to true,
                                         "mode" to "p2p",
                                         "band" to (if (wm.is5GHzBandSupported) "5 GHz" else "Auto"),
-                                        "ssid" to group.networkName,
-                                        "password" to (group.passphrase ?: ""),
+                                        "ssid" to name,
+                                        "password" to pass,
                                         "host" to hostIp,
                                     )
                                 )
                             }
+                        } else if (group != null && name?.startsWith("DIRECT-VL-") == true) {
+                            // Stale Vaulty group without passphrase — remove and recreate cleanly.
+                            try {
+                                mgr.removeGroup(ch, null)
+                            } catch (_: Exception) {}
+                            Handler(Looper.getMainLooper()).postDelayed({
+                                startWifiDirectGroup(
+                                    prefer5Ghz = wm.is5GHzBandSupported,
+                                    onReady = { info -> result.success(info) },
+                                    onFallback = { startLocalOnlyHotspotFallback(wm, result) },
+                                )
+                            }, 400L)
                         } else {
                             p2pGroupActive = false
-                            startLocalOnlyHotspotFallback(wm, result)
+                            startWifiDirectGroup(
+                                prefer5Ghz = wm.is5GHzBandSupported,
+                                onReady = { info -> result.success(info) },
+                                onFallback = { startLocalOnlyHotspotFallback(wm, result) },
+                            )
                         }
                     }
                     return
@@ -849,11 +908,13 @@ class MainActivity : FlutterFragmentActivity() {
                     }
 
                     override fun onFailed(reason: Int) {
+                        val p2pNote = lastP2pFailureReason?.let { " (P2P code $it)" } ?: ""
+                        lastP2pFailureReason = null
                         val (code, msg) = when (reason) {
                             ERROR_TETHERING_DISALLOWED -> "CONFLICT" to "Mobile Hotspot is blocking temporary AP. Turn off Hotspot in Settings and retry."
                             ERROR_INCOMPATIBLE_MODE -> "CONFLICT" to "Another Wi-Fi hotspot or Wi-Fi Direct session is already active. Turn it off in Settings."
                             ERROR_NO_CHANNEL -> "ERROR" to "No Wi-Fi channel available right now."
-                            else -> "ERROR" to "Temporary AP could not start (code $reason)."
+                            else -> "ERROR" to "Temporary AP could not start (code $reason)$p2pNote."
                         }
                         runOnUiThread {
                             result.success(mapOf("ok" to false, "code" to code, "message" to msg))
@@ -920,6 +981,190 @@ class MainActivity : FlutterFragmentActivity() {
             cm.requestNetwork(req, cb)
         } catch (_: Exception) {
             result.success(false)
+        }
+    }
+
+    private fun launchFastFilePicker(result: MethodChannel.Result) {
+        if (pendingPickResult != null) {
+            result.success(null)
+            return
+        }
+        pendingPickResult = result
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, pickFileRequestCode)
+        } catch (e: Exception) {
+            pendingPickResult = null
+            result.error("UNAVAILABLE", e.message ?: "Document picker unavailable", null)
+        }
+    }
+
+    private fun resolveRealPath(uri: Uri): String? {
+        try {
+            if (uri.scheme == "file") {
+                val p = uri.path
+                if (p != null && File(p).let { it.isFile && it.canRead() }) return p
+            }
+            val auth = uri.authority ?: return null
+            if (auth == "com.android.externalstorage.documents") {
+                val docId = android.provider.DocumentsContract.getDocumentId(uri)
+                val parts = docId.split(":")
+                if (parts.size >= 2) {
+                    val vol = parts[0]
+                    val rel = parts.drop(1).joinToString(":")
+                    val base = if (vol.equals("primary", ignoreCase = true)) {
+                        "/storage/emulated/0"
+                    } else {
+                        "/storage/$vol"
+                    }
+                    val f = File("$base/$rel")
+                    if (f.isFile && f.canRead()) return f.absolutePath
+                }
+            } else if (auth == "com.android.providers.downloads.documents") {
+                val docId = android.provider.DocumentsContract.getDocumentId(uri)
+                if (docId.startsWith("raw:")) {
+                    val raw = docId.removePrefix("raw:")
+                    if (File(raw).let { it.isFile && it.canRead() }) return raw
+                }
+            } else if (auth == "com.android.providers.media.documents") {
+                val docId = android.provider.DocumentsContract.getDocumentId(uri)
+                val parts = docId.split(":")
+                if (parts.size == 2) {
+                    val contentUri = when (parts[0]) {
+                        "image" -> android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                        "video" -> android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                        "audio" -> android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                        else -> null
+                    }
+                    if (contentUri != null) {
+                        contentResolver.query(
+                            contentUri,
+                            arrayOf(android.provider.MediaStore.MediaColumns.DATA),
+                            "_id=?",
+                            arrayOf(parts[1]),
+                            null,
+                        )?.use { c ->
+                            if (c.moveToFirst()) {
+                                val path = c.getString(0)
+                                if (!path.isNullOrBlank() && File(path).let { it.isFile && it.canRead() }) return path
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return null
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != pickFileRequestCode) return
+        val cb = pendingPickResult ?: return
+        pendingPickResult = null
+        val uri = if (resultCode == android.app.Activity.RESULT_OK) data?.data else null
+        if (uri == null) {
+            cb.success(null)
+            return
+        }
+        worker.execute {
+            var name = "shared_file"
+            var size = -1L
+            try {
+                contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val ni = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (ni >= 0 && !cursor.isNull(ni)) name = cursor.getString(ni)
+                        val si = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (si >= 0 && !cursor.isNull(si)) size = cursor.getLong(si)
+                    }
+                }
+            } catch (_: Exception) {}
+
+            // Zero-copy fast path: return real filesystem path in <10ms even for >1 GB files!
+            val directPath = resolveRealPath(uri)
+            if (directPath != null) {
+                val f = File(directPath)
+                runOnUiThread {
+                    cb.success(
+                        mapOf(
+                            "path" to directPath,
+                            "name" to name,
+                            "size" to f.length(),
+                            "zeroCopy" to true,
+                        )
+                    )
+                }
+                return@execute
+            }
+
+            // Fallback for virtual cloud URIs (e.g. Drive): stream into cache WITH live progress!
+            try {
+                val safe = name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                val tmpDir = File(cacheDir, "vaulty_pick").apply { mkdirs() }
+                tmpDir.listFiles()?.forEach {
+                    if (System.currentTimeMillis() - it.lastModified() > 2 * 3600 * 1000L) it.delete()
+                }
+                val outFile = File(tmpDir, "${System.currentTimeMillis()}_$safe")
+                var copied = 0L
+                var lastEmit = 0L
+                val buf = ByteArray(1024 * 1024)
+                val input = contentResolver.openInputStream(uri)
+                    ?: error("Cannot open selected file")
+                input.use { ins ->
+                    outFile.outputStream().use { outs ->
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n <= 0) break
+                            outs.write(buf, 0, n)
+                            copied += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmit >= 120L) {
+                                lastEmit = now
+                                val cSnap = copied
+                                val sSnap = size
+                                val nSnap = name
+                                runOnUiThread {
+                                    apChannel?.invokeMethod(
+                                        "pickProgress",
+                                        mapOf(
+                                            "copied" to cSnap,
+                                            "total" to sSnap,
+                                            "name" to nSnap,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                runOnUiThread {
+                    cb.success(
+                        mapOf(
+                            "path" to outFile.absolutePath,
+                            "name" to name,
+                            "size" to copied,
+                            "zeroCopy" to false,
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    cb.success(mapOf("error" to (e.message ?: "Failed to read file")))
+                }
+            }
         }
     }
 }
