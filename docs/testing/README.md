@@ -10,6 +10,7 @@ Every test and benchmark pass for Vaulty MUST be saved as a permanent Markdown r
 6. **Follow-Up Fixes & Remaining Bottlenecks** (distinguishing measured ceilings from open software work).
 
 ## Reports Index
+- [Vaulty Desktop v0.5.0 (Rust + Tauri 2.0) — Rebuild & Multi-OS Release Report (2027-01-02)](../TAURI_DESKTOP_V05_REPORT.md)
 - [Connection Binding, Retry/Rejoin & Diagnostics Verification Report (`v0.4.0-build.65`, 2027-01-02)](../CONNECT_FIX_B65_VERIFICATION_REPORT.md)
 - [UX, AP-Gated QR, Fast Picker & Offline Cache Verification Report (`v0.4.0-build.63`, 2027-01-02)](../UX_OFFLINE_AND_FASTPICK_VERIFICATION_REPORT.md)
 - [Vaulty `v0.4.0-build.58` Release Verification Report (2027-01-02)](../RELEASE_B58_VERIFICATION_REPORT.md)
