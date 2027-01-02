@@ -29,6 +29,35 @@ class LocalApInfo {
 /// conflict detection, and direct OS settings launchers.
 class LocalApBridge {
   static const _ch = MethodChannel('app.vaulty/ap');
+  static void Function()? _onApLost;
+  static void Function(int copied, int total, String name)? _onPickProgress;
+  static bool _handlerInstalled = false;
+
+  static void _ensureHandler() {
+    if (_handlerInstalled) return;
+    _handlerInstalled = true;
+    _ch.setMethodCallHandler((call) async {
+      if (call.method == 'pickProgress') {
+        final map = call.arguments as Map<dynamic, dynamic>?;
+        if (map != null && _onPickProgress != null) {
+          final copied = (map['copied'] as num?)?.toInt() ?? 0;
+          final total = (map['total'] as num?)?.toInt() ?? -1;
+          final name = map['name'] as String? ?? 'file';
+          _onPickProgress!(copied, total, name);
+        }
+      } else if (call.method == 'apLost') {
+        _onApLost?.call();
+      }
+    });
+  }
+
+  /// Registers a callback invoked if Android drops a bound temporary AP network.
+  static void setOnApLost(void Function()? callback) {
+    _onApLost = callback;
+    if (Platform.isAndroid && callback != null) {
+      _ensureHandler();
+    }
+  }
 
   static Future<LocalApInfo> startTemporaryAp() async {
     if (!Platform.isAndroid) {
@@ -96,6 +125,14 @@ class LocalApBridge {
     }
   }
 
+  /// Releases any bound temporary AP network so LAN / Manual / Drive calls route normally.
+  static Future<void> disconnectFromAp() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod<void>('disconnectAp');
+    } catch (_) {}
+  }
+
   /// Opens the relevant OS Wi-Fi / Hotspot / App Permissions settings page.
   static Future<void> openSettings(String kind) async {
     if (!Platform.isAndroid) return;
@@ -160,19 +197,8 @@ class LocalApBridge {
     void Function(int copied, int total, String name)? onProgress,
   }) async {
     if (!Platform.isAndroid) return null;
-    if (onProgress != null) {
-      _ch.setMethodCallHandler((call) async {
-        if (call.method == 'pickProgress') {
-          final map = call.arguments as Map<dynamic, dynamic>?;
-          if (map != null) {
-            final copied = (map['copied'] as num?)?.toInt() ?? 0;
-            final total = (map['total'] as num?)?.toInt() ?? -1;
-            final name = map['name'] as String? ?? 'file';
-            onProgress(copied, total, name);
-          }
-        }
-      });
-    }
+    _ensureHandler();
+    _onPickProgress = onProgress;
     try {
       final res = await _ch.invokeMapMethod<String, dynamic>('pickFileFast');
       if (res == null) return null;
@@ -190,9 +216,7 @@ class LocalApBridge {
         zeroCopy: res['zeroCopy'] == true,
       );
     } finally {
-      if (onProgress != null) {
-        _ch.setMethodCallHandler(null);
-      }
+      _onPickProgress = null;
     }
   }
 }

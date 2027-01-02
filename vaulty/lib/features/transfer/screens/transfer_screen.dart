@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' show ImageFilter;
 import 'package:file_picker/file_picker.dart';
@@ -48,6 +49,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
   LocalApInfo? _apInfo;
   bool _apStarting = false;
   bool _qrMorphing = false;
+  String _qrOverlayReason = 'Creating sharing point…';
   bool _allowLanFallback = false;
   bool _pickingFile = false;
   String? _pickStatus;
@@ -63,6 +65,8 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
   double peakSpeedBps = 0;
   String? _resolvedDeviceName;
   (String host, int port)? _lastTarget;
+  PairingToken? _lastPairingToken;
+  (File file, String name, int size)? _lastPickedFile;
   List<TransferHistoryEntry> _history = const [];
 
   bool get _apReady =>
@@ -83,6 +87,14 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    LocalApBridge.setOnApLost(() {
+      if (!mounted) return;
+      final hadAp = _apConnectedLabel != null;
+      setState(() => _apConnectedLabel = null);
+      if (hadAp && _mode == _ShareMode.send) {
+        notice(context, 'Receiver Wi-Fi link dropped — will reconnect on send/retry.');
+      }
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _loadDeviceName();
       _loadHistory();
@@ -167,6 +179,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    LocalApBridge.setOnApLost(null);
     _disposeScanner();
     final active =
         _activeSendEngine != null || _activeReceiveEngine != null;
@@ -361,11 +374,14 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
   Future<void> _enterReceiveMode() async {
     _disposeScanner();
     _clearStickyResultIfIdle();
+    await LocalApBridge.disconnectFromAp();
+    if (!mounted) return;
     setState(() {
       _mode = _ShareMode.receive;
       _stopAfterActiveTransfer = false;
       _allowLanFallback = false;
       _qrMorphing = false;
+      _apConnectedLabel = null;
     });
     if (!receiving) {
       await _startReceiving();
@@ -400,11 +416,18 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
     }
     if (_mode == _ShareMode.send) {
       _disposeScanner();
+      if (!_isTransferActive && _activeSendEngine == null) {
+        await LocalApBridge.disconnectFromAp();
+        _lastPairingToken = null;
+        _lastPickedFile = null;
+      }
+      if (!mounted) return;
       setState(() {
         _mode = _ShareMode.landing;
         _pickingFile = false;
         _pickStatus = null;
         _pickProgress = null;
+        _apConnectedLabel = null;
       });
     }
   }
@@ -415,6 +438,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
       _apStarting = true;
       _allowLanFallback = false;
       _qrMorphing = false;
+      _qrOverlayReason = 'Creating sharing point…';
     });
     final info = await LocalApBridge.startTemporaryAp();
     if (!mounted) return;
@@ -438,7 +462,10 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
   Future<void> _regenerateQrWithMorph() async {
     if (_qrMorphing) return;
     final reduced = mounted && MediaQuery.disableAnimationsOf(context);
-    setState(() => _qrMorphing = true);
+    setState(() {
+      _qrMorphing = true;
+      _qrOverlayReason = 'Refreshing QR…';
+    });
     if (!reduced) {
       await Future<void>.delayed(const Duration(milliseconds: 300));
     }
@@ -456,7 +483,10 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
   Future<void> _enableLanFallback() async {
     if (_qrMorphing) return;
     final reduced = mounted && MediaQuery.disableAnimationsOf(context);
-    setState(() => _qrMorphing = true);
+    setState(() {
+      _qrMorphing = true;
+      _qrOverlayReason = 'Switching to same Wi-Fi…';
+    });
     await _refreshPairingToken(forceLan: true);
     if (!mounted) return;
     if (!reduced) {
@@ -690,6 +720,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
       notice(context, 'QR pairing data expired. Refresh QR on the receiver.');
       return;
     }
+    _lastPairingToken = token;
     if (token.apSsid != null && token.apSsid!.isNotEmpty) {
       if (Platform.isAndroid) {
         setState(() => _apConnectedLabel = null);
@@ -714,12 +745,28 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
           'Join Wi-Fi "${token.apSsid}" if on a separate network, then retry.',
         );
       }
+    } else {
+      await LocalApBridge.disconnectFromAp();
+      if (mounted) setState(() => _apConnectedLabel = null);
     }
-    await _sendFileTo(token.host, token.port);
+    await _sendFileTo(token.host, token.port, pairingToken: token);
   }
 
-  Future<void> _sendFileTo(String host, int port) async {
+  Future<void> _sendFileTo(
+    String host,
+    int port, {
+    PairingToken? pairingToken,
+  }) async {
     if (_pickingFile) return;
+    if (pairingToken == null) {
+      // Sending via Nearby or Manual — release any stale QR AP binding so LAN routes normally.
+      _lastPairingToken = null;
+      await LocalApBridge.disconnectFromAp();
+      if (mounted && _apConnectedLabel != null) {
+        setState(() => _apConnectedLabel = null);
+      }
+    }
+    if (!mounted) return;
     setState(() {
       _pickingFile = true;
       _pickStatus = 'Opening file picker…';
@@ -777,7 +824,14 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
         _pickStatus = null;
         _pickProgress = null;
       });
-      await _startPickedFileTransfer(host, port, file, fileName, fileSize);
+      await _startPickedFileTransfer(
+        host,
+        port,
+        file,
+        fileName,
+        fileSize,
+        pairingToken: pairingToken,
+      );
     } finally {
       if (mounted && _pickingFile) {
         setState(() {
@@ -789,17 +843,36 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
     }
   }
 
+  String _describeConnectError(Object error) {
+    if (error is TimeoutException) return 'Connection timed out';
+    final msg = error.toString().toLowerCase();
+    if (msg.contains('connection refused') || msg.contains('errno = 111') || msg.contains('errno = 61')) {
+      return 'Connection refused';
+    }
+    if (msg.contains('network is unreachable') || msg.contains('errno = 101')) {
+      return 'Network unreachable';
+    }
+    if (msg.contains('no route to host') || msg.contains('errno = 113')) {
+      return 'No route to host';
+    }
+    if (msg.contains('timed out')) return 'Connection timed out';
+    return 'Unreachable';
+  }
+
   Future<void> _startPickedFileTransfer(
     String host,
     int port,
     File file,
     String fileName,
-    int fileSize,
-  ) async {
+    int fileSize, {
+    PairingToken? pairingToken,
+  }) async {
     final config = ref.read(transferConfigProvider);
     final caps = ref.read(localCapabilitiesProvider).valueOrNull;
 
     _lastTarget = (host, port);
+    _lastPickedFile = (file, fileName, fileSize);
+    if (pairingToken != null) _lastPairingToken = pairingToken;
     peakSpeedBps = 0;
     _lastElapsed = null;
     final sw = Stopwatch()..start();
@@ -810,59 +883,125 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
       stageIndex: 0,
       stageTitle: 'Connecting to receiver…',
       stageDetail:
-          'Opening Wi-Fi / USB streams · Next: Chunking & X25519 handshake',
+          'Opening Wi-Fi / USB streams to $host:$port · Next: Chunking & X25519 handshake',
     );
 
     final links = <TransferLink>[];
     var nextId = 1;
     try {
-      final connectJobs = <Future<TransferLink?>>[];
-      if (config.wifiEnabled) {
-        final recommended = caps?.recommendedStreams ?? config.parallelStreamsPerLink;
-        final count = (recommended > config.parallelStreamsPerLink
-                ? recommended
-                : config.parallelStreamsPerLink)
-            .clamp(1, 8);
-        for (var i = 0; i < count; i++) {
-          final id = nextId++;
-          connectJobs.add(
-            TcpTransferLink.connect(
-              id: id,
-              medium: TransferMedium.wifi,
-              host: host,
-              port: port,
-              timeout: const Duration(seconds: 3),
-            ).then<TransferLink?>((l) => l, onError: (_) => null),
-          );
+      String? lastConnErr;
+      final effectiveToken = pairingToken ?? _lastPairingToken;
+      final hasApToken =
+          effectiveToken?.apSsid != null && effectiveToken!.apSsid!.isNotEmpty;
+      final candidateHosts = <String>[host];
+      if (hasApToken) {
+        if (!candidateHosts.contains('192.168.49.1')) {
+          candidateHosts.add('192.168.49.1');
+        }
+        if (!candidateHosts.contains('192.168.43.1')) {
+          candidateHosts.add('192.168.43.1');
         }
       }
-      if (config.usbEnabled && host != UsbTransportHelper.adbTunnelHost) {
-        // Open parallel USB tunnel streams (saturates USB 3.0 / adb reverse cleanly).
-        final usbStreams = (caps?.hasUsb3 == true) ? 4 : 2;
-        for (var i = 0; i < usbStreams; i++) {
-          final id = nextId++;
-          connectJobs.add(
-            TcpTransferLink.connect(
-              id: id,
-              medium: TransferMedium.usb,
-              host: UsbTransportHelper.adbTunnelHost,
-              port: UsbTransportHelper.adbTunnelPort,
-              timeout: const Duration(milliseconds: 900),
-            ).then<TransferLink?>((l) => l, onError: (_) => null),
-          );
+      var connectedHost = host;
+      for (var attempt = 0; attempt < 3 && links.isEmpty; attempt++) {
+        if (attempt > 0) {
+          final delayMs = attempt == 1 ? 450 : 900;
+          if (mounted) {
+            ref.read(transferSnapshotProvider.notifier).state = TransferSnapshot(
+              state: TransferState.preparing,
+              fileName: fileName,
+              totalBytes: fileSize,
+              stageIndex: 0,
+              stageTitle: 'Retrying connection (${attempt + 1}/3)…',
+              stageDetail: hasApToken && attempt == 1 && Platform.isAndroid
+                  ? 'Re-joining ${effectiveToken.apSsid}…'
+                  : 'Probing $host:$port · Next: Chunking & X25519 handshake',
+            );
+          }
+          if (hasApToken && attempt == 1 && Platform.isAndroid) {
+            final rejoined = await LocalApBridge.connectToAp(
+              ssid: effectiveToken.apSsid!,
+              password: effectiveToken.apPassword ?? '',
+            );
+            if (mounted && rejoined) {
+              setState(
+                () => _apConnectedLabel = 'Connected to ${effectiveToken.apSsid}',
+              );
+            }
+          }
+          await Future<void>.delayed(Duration(milliseconds: delayMs));
         }
-      }
-      final results = await Future.wait(connectJobs);
-      for (final l in results) {
-        if (l != null) links.add(l);
+
+        final targets = attempt == 0 ? [host] : candidateHosts;
+        for (final targetHost in targets) {
+          if (links.isNotEmpty) break;
+          final connectJobs = <Future<TransferLink?>>[];
+          if (config.wifiEnabled) {
+            final recommended =
+                caps?.recommendedStreams ?? config.parallelStreamsPerLink;
+            final count = (recommended > config.parallelStreamsPerLink
+                    ? recommended
+                    : config.parallelStreamsPerLink)
+                .clamp(1, 8);
+            for (var i = 0; i < count; i++) {
+              final id = nextId++;
+              connectJobs.add(
+                TcpTransferLink.connect(
+                  id: id,
+                  medium: TransferMedium.wifi,
+                  host: targetHost,
+                  port: port,
+                  timeout: const Duration(seconds: 3),
+                ).then<TransferLink?>(
+                  (l) => l,
+                  onError: (Object e) {
+                    lastConnErr ??= _describeConnectError(e);
+                    return null;
+                  },
+                ),
+              );
+            }
+          }
+          if (config.usbEnabled &&
+              targetHost != UsbTransportHelper.adbTunnelHost) {
+            final usbStreams = (caps?.hasUsb3 == true) ? 4 : 2;
+            for (var i = 0; i < usbStreams; i++) {
+              final id = nextId++;
+              connectJobs.add(
+                TcpTransferLink.connect(
+                  id: id,
+                  medium: TransferMedium.usb,
+                  host: UsbTransportHelper.adbTunnelHost,
+                  port: UsbTransportHelper.adbTunnelPort,
+                  timeout: const Duration(milliseconds: 900),
+                ).then<TransferLink?>(
+                  (l) => l,
+                  onError: (Object e) {
+                    lastConnErr ??= _describeConnectError(e);
+                    return null;
+                  },
+                ),
+              );
+            }
+          }
+          final results = await Future.wait(connectJobs);
+          for (final l in results) {
+            if (l != null) links.add(l);
+          }
+          if (links.isNotEmpty) {
+            connectedHost = targetHost;
+          }
+        }
       }
       if (links.isEmpty) {
-        ref.read(transferSnapshotProvider.notifier).state =
-            const TransferSnapshot(
-              state: TransferState.failed,
-              error:
-                  'Could not connect over Wi-Fi or USB. Make sure the receiver is open.',
-            );
+        final reason = lastConnErr != null ? ' ($lastConnErr)' : '';
+        ref.read(transferSnapshotProvider.notifier).state = TransferSnapshot(
+          state: TransferState.failed,
+          fileName: fileName,
+          totalBytes: fileSize,
+          error:
+              'Could not connect to $host:$port$reason. Make sure both devices are on the same Wi-Fi/AP (or USB) and the receiver is open.',
+        );
         await _recordHistory(
           fileName: fileName,
           sizeBytes: fileSize,
@@ -872,10 +1011,11 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
           peakBps: 0,
         );
         if (mounted) {
-          notice(context, 'Could not connect. Ensure receiver is open.');
+          notice(context, 'Could not connect to $host:$port$reason');
         }
         return;
       }
+      _lastTarget = (connectedHost, port);
 
       final wifiOnly = links.every((l) => l.medium == TransferMedium.wifi);
       final fastLink =
@@ -977,26 +1117,10 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
       );
       final config = ref.read(transferConfigProvider);
       final caps = await ref.read(localCapabilitiesProvider.future);
-      _receiverServer = server;
-      await _refreshPairingToken();
-      await ref.read(lanDiscoveryProvider).startReceivingBeacon(
-        localId: ref.read(transferDeviceIdProvider),
-        localName: _localDeviceName(),
-        transferPort: LanDiscovery.defaultTransferPort,
-        mediums: config.enabledMediums,
-        maxEstimatedMbps: caps.estimatedMaxMbps,
-        hasUsb3: caps.hasUsb3,
-        cpuCores: caps.cpuCores,
-      );
-      if (mounted) {
-        setState(() => receiving = true);
-      }
-
-      // Kick off temporary Wi-Fi AP creation in parallel (conflict-safe).
-      _startTempAp(force: true);
-
       final outDir = await _resolveOutputDir();
+      _receiverServer = server;
       var linkId = 1;
+      // Attach accept handler BEFORE advertising QR/beacon so early senders never race setup.
       server.listen(
         (socket) {
           final medium = socket.address.address == '127.0.0.1'
@@ -1088,6 +1212,21 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
         },
         onError: (_) {},
       );
+      await _refreshPairingToken();
+      await ref.read(lanDiscoveryProvider).startReceivingBeacon(
+        localId: ref.read(transferDeviceIdProvider),
+        localName: _localDeviceName(),
+        transferPort: LanDiscovery.defaultTransferPort,
+        mediums: config.enabledMediums,
+        maxEstimatedMbps: caps.estimatedMaxMbps,
+        hasUsb3: caps.hasUsb3,
+        cpuCores: caps.cpuCores,
+      );
+      if (mounted) {
+        setState(() => receiving = true);
+      }
+      // Kick off temporary Wi-Fi AP creation in parallel (conflict-safe).
+      _startTempAp(force: true);
     } catch (e) {
       if (mounted) {
         setState(() => _apStarting = false);
@@ -1446,9 +1585,7 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                                           Text(
                                             !receiving
                                                 ? 'Starting listener…'
-                                                : _qrMorphing
-                                                ? 'Refreshing QR…'
-                                                : 'Creating sharing point…',
+                                                : _qrOverlayReason,
                                             style: ctx.type.labelLarge?.copyWith(
                                               fontWeight: FontWeight.w600,
                                             ),
@@ -1581,7 +1718,9 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                     ),
                     const SizedBox(height: Space.xs),
                     Text(
-                      'Local files open instantly without copying · Next: Connect & encrypt',
+                      _pickProgress != null
+                          ? 'Preparing local cache copy · Next: Connect & encrypt'
+                          : 'Local files open instantly without copying · Next: Connect & encrypt',
                       style: context.mutedCaption,
                     ),
                   ],
@@ -2276,8 +2415,25 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                         label: 'Retry',
                         icon: AppIcons.refresh,
                         secondary: true,
-                        onPressed: () =>
-                            _sendFileTo(_lastTarget!.$1, _lastTarget!.$2),
+                        onPressed: () {
+                          final picked = _lastPickedFile;
+                          if (picked != null) {
+                            _startPickedFileTransfer(
+                              _lastTarget!.$1,
+                              _lastTarget!.$2,
+                              picked.$1,
+                              picked.$2,
+                              picked.$3,
+                              pairingToken: _lastPairingToken,
+                            );
+                          } else {
+                            _sendFileTo(
+                              _lastTarget!.$1,
+                              _lastTarget!.$2,
+                              pairingToken: _lastPairingToken,
+                            );
+                          }
+                        },
                       ),
                     ),
                     const SizedBox(width: Space.xs),
@@ -2290,7 +2446,11 @@ class _TransferScreenState extends ConsumerState<TransferScreen>
                       onPressed: () {
                         ref.read(transferSnapshotProvider.notifier).state =
                             const TransferSnapshot();
-                        setState(() => _lastElapsed = null);
+                        setState(() {
+                          _lastElapsed = null;
+                          _lastPickedFile = null;
+                          _lastPairingToken = null;
+                        });
                       },
                     ),
                   ),

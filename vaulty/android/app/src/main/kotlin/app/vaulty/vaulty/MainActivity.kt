@@ -56,6 +56,7 @@ class MainActivity : FlutterFragmentActivity() {
     private var p2pChannel: WifiP2pManager.Channel? = null
     private var p2pGroupActive = false
     private var apNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var apBoundNetwork: Network? = null
     private var pendingApResult: MethodChannel.Result? = null
     private var pendingPickResult: MethodChannel.Result? = null
     private var lastP2pFailureReason: Int? = null
@@ -137,6 +138,10 @@ class MainActivity : FlutterFragmentActivity() {
                     }
                     "stopAp" -> {
                         stopLocalHotspot()
+                        result.success(null)
+                    }
+                    "disconnectAp" -> {
+                        disconnectFromTempAp()
                         result.success(null)
                     }
                     "connectAp" -> {
@@ -616,6 +621,34 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
 
+    private fun findApInterfaceIpv4(): String? {
+        for (candidate in listOf("swlan0", "ap0", "wlan1", "wlan2", "softap0")) {
+            findInterfaceIpv4(candidate)?.let { return it }
+        }
+        return try {
+            java.net.NetworkInterface.getNetworkInterfaces()?.toList()
+                ?.firstOrNull { ni ->
+                    val n = ni.name.lowercase()
+                    n.startsWith("p2p") || n.startsWith("ap") || n.startsWith("swlan") || n.contains("softap")
+                }
+                ?.inetAddresses?.toList()
+                ?.firstOrNull { it is java.net.Inet4Address && !it.isLoopbackAddress }
+                ?.hostAddress
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun disconnectFromTempAp() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.bindProcessToNetwork(null)
+            apNetworkCallback?.let { cm.unregisterNetworkCallback(it) }
+        } catch (_: Exception) {}
+        apNetworkCallback = null
+        apBoundNetwork = null
+    }
+
     private fun stopLocalHotspot() {
         if (p2pGroupActive) {
             p2pGroupActive = false
@@ -631,12 +664,7 @@ class MainActivity : FlutterFragmentActivity() {
             hotspotReservation?.close()
         } catch (_: Exception) {}
         hotspotReservation = null
-        try {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            cm.bindProcessToNetwork(null)
-            apNetworkCallback?.let { cm.unregisterNetworkCallback(it) }
-        } catch (_: Exception) {}
-        apNetworkCallback = null
+        disconnectFromTempAp()
     }
 
     private fun requiredApPermission(): String =
@@ -894,15 +922,17 @@ class MainActivity : FlutterFragmentActivity() {
                             @Suppress("DEPRECATION")
                             reservation.wifiConfiguration?.preSharedKey?.trim('"') ?: ""
                         }
+                        val hostIp = findApInterfaceIpv4()
                         runOnUiThread {
                             result.success(
-                                mapOf(
-                                    "ok" to true,
-                                    "mode" to "ap",
-                                    "band" to "Auto",
-                                    "ssid" to ssid,
-                                    "password" to pwd,
-                                )
+                                buildMap<String, Any?> {
+                                    put("ok", true)
+                                    put("mode", "ap")
+                                    put("band", "Auto")
+                                    put("ssid", ssid)
+                                    put("password", pwd)
+                                    if (hostIp != null) put("host", hostIp)
+                                }
                             )
                         }
                     }
@@ -951,19 +981,37 @@ class MainActivity : FlutterFragmentActivity() {
             result.success(false)
             return
         }
+        // Always release any prior WifiNetworkSpecifier callback & stale process binding first.
+        disconnectFromTempAp()
         try {
             val spec = WifiNetworkSpecifier.Builder()
                 .setSsid(ssid)
                 .apply { if (password.isNotEmpty()) setWpa2Passphrase(password) }
                 .build()
+            // Local-only sharing APs have no internet; remove NET_CAPABILITY_INTERNET so
+            // ConnectivityService matches immediately instead of stalling/dropping.
             val req = NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .setNetworkSpecifier(spec)
                 .build()
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val handler = Handler(Looper.getMainLooper())
             var replied = false
+            val cbRef = arrayOfNulls<ConnectivityManager.NetworkCallback>(1)
+            val timeoutTask = Runnable {
+                if (!replied) {
+                    replied = true
+                    disconnectFromTempAp()
+                    runOnUiThread { result.success(false) }
+                }
+            }
+            handler.postDelayed(timeoutTask, 15_000L)
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    handler.removeCallbacks(timeoutTask)
+                    if (apNetworkCallback !== cbRef[0]) return
+                    apBoundNetwork = network
                     cm.bindProcessToNetwork(network)
                     if (!replied) {
                         replied = true
@@ -971,15 +1019,28 @@ class MainActivity : FlutterFragmentActivity() {
                     }
                 }
                 override fun onUnavailable() {
+                    handler.removeCallbacks(timeoutTask)
+                    if (apNetworkCallback === cbRef[0]) {
+                        disconnectFromTempAp()
+                    }
                     if (!replied) {
                         replied = true
                         runOnUiThread { result.success(false) }
                     }
                 }
+                override fun onLost(network: Network) {
+                    if (apBoundNetwork == network) {
+                        cm.bindProcessToNetwork(null)
+                        apBoundNetwork = null
+                        runOnUiThread { apChannel?.invokeMethod("apLost", null) }
+                    }
+                }
             }
+            cbRef[0] = cb
             apNetworkCallback = cb
             cm.requestNetwork(req, cb)
         } catch (_: Exception) {
+            disconnectFromTempAp()
             result.success(false)
         }
     }

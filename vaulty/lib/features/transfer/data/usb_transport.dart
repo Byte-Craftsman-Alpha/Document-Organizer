@@ -144,6 +144,7 @@ class UsbTransportHelper {
         final ip = iface.addresses.first.address;
         final isAp =
             name == 'wlan1' ||
+            name == 'wlan2' ||
             name.startsWith('p2p') ||
             name.startsWith('ap') ||
             name.startsWith('swlan') ||
